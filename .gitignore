@@ -4,3 +4,10 @@ __pycache__/
 *.pyc
 preferences.ini
 *.log
+/tools/installer/build/
+*.exe
+*.dll
+*.pdb
+BugReport.html
+BugReport-Crash.html
+bug-report-pending.txt

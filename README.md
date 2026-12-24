@@ -1,28 +1,47 @@
-> **Release safety notice (22 December 2026):** The optional unsigned Windows installer EXE is on hold after VirusTotal detections. Do not download or run that executable until the review is complete. Use the existing ZIP release and manual installation instructions instead.
+# SLoot 0.3.3-alpha | Smart Looting and Corpse Radar
 
-[Русская инструкция](docs/F8_RU.md)
+> **Release safety notice:** the old optional unsigned installer EXE remains on hold after reported VirusTotal detections. Do not download or run it. Do not disable security protection. Use the manual ZIP. A replacement installer is under source review, not released or signed.
 
-# SLoot 0.3.1 alpha | Smart Looting and Corpse Radar
+[Русский](docs/F8_RU.md) · [简体中文](docs/README_ZH.md)
 
-## What's changed since 0.3.0
+SLoot is an open-source single-player S.T.A.L.K.E.R. 2 mod for looting and corpse radar. It requires compatible UE4SS, installed separately.
 
-- Fixed a missed hotkey press after closing the inventory. If the game accepts a loot request but never opens the window, SLoot tries the backpack instead.
-- Improved detection of bodies indoors. In the basic panel, Take Best from Body opens the nearby body and collects eligible items in one click. The radar still lets you inspect a body without taking anything.
-- Take from Ground checks low items again when the game reports them out of sight. This helps with food, drinks and medical supplies on floors and tables. The mod checks for obstacles again before pickup and recognises more canned foods and energy drinks.
-- Take Best prioritises quest items and PDAs even if they have no price or weight. These can exceed your selected weight target. The game decides whether they can be taken.
-- Adjusted the close icon on both panels. Changed how To Body accesses the interface and checks for dead characters after a reported crash. The crash fix still needs confirmation in game.
-- Ctrl+Shift+R reloads SLoot on supported UE4SS builds while idle. SCraft may also reload if installed. Fully restart the game when installing an update.
+## Changes in 0.3.3-alpha
 
-## Install or update
+- Simplified Chinese joins Russian and English.
+- More menu hotkeys, including V; preferences persist. Keys already registered with UE4SS and internal SLoot keys cannot be selected.
+- Earlier UI, ground-artifact pickup, 5–100 m search radius and voluntary error-reporting improvements retained.
 
-1. Back up your saves and your existing LutMaster folder. Exit the game. Install a compatible UE4SS separately for S.T.A.L.K.E.R. 2 on Windows.
-2. Extract the ue4ss folder into Stalker2/Binaries/Win64 and allow files to be replaced. Check for ue4ss/Mods/LutMaster/Scripts/main.lua. The ZIP contains no installer or personal settings.
-3. Load a save and press F8 or your saved hotkey. Change the language and hotkey under Advanced → Settings.
+## Manual installation and removal
 
-## Controls and precautions
+1. Close the game and back up your saves and any existing SLoot installation. Install compatible UE4SS separately.
+2. Extract the current Simple Install ZIP into the game root (beside Stalker2.exe). This places SLoot in `Stalker2/Binaries/Win64/ue4ss/Mods/LutMaster`.
+3. Start the game, load a save and press F8 or your previously selected hotkey. Advanced → Settings changes language or hotkey. Use a key that is not already assigned by the game or another mod.
+4. To remove SLoot, exit the game and move only the `LutMaster` folder out of `ue4ss/Mods`. Restore an earlier backup to roll back. Do not remove UE4SS or other mods.
 
-Take from Ground offers All, Weapons, Supplies and Ammo. To Body and Drop offer category actions with a second click to confirm. Whole Backpack starts immediately. Save first. Completed transfers cannot be undone. This single-player alpha was tested offline. Results can vary with the game build and other mods.
+This is an alpha. Test on a backed-up save. Completed transfers are not undoable. Native game item names follow the game language. Chinese menu text and key switching have been tested in an offline mock; final Chinese font rendering in the game still requires an in-game check.
 
-To uninstall, exit the game and move LutMaster out of ue4ss/Mods. Restore your backup to roll back.
+## Self-build
 
-The installer source under tools/installer is retained for review only.
+Build instructions in this repository are intended for reviewers and developers, not a recommendation to distribute an unsigned executable. The replacement installer source contains only the verified 0.3.3 runtime Lua files and enabled.txt; the unused decorative JPGs are omitted. No UE4SS, game files, third-party executables or personal settings are distributed.
+
+On Windows, ensure Python 3 and the built-in Microsoft .NET Framework 4 compiler are already available. From a clean checkout:
+
+```powershell
+python tools/build_simple_release.py
+python tools/installer/build.py --test
+```
+
+The first command creates a manual ZIP under `dist/`. The second creates an **unsigned source-review build** under `tools/installer/build/`, verifies the payload against the committed SHA-256 manifest and runs a separate test executable against disposable fixtures. It does not launch the installer UI, the game or the old EXE.
+
+The candidate installer asks the user to select the game folder, checks UE4SS, and installs only SLoot. It has no network access, no registry or process scanning, no elevation, and never starts the game. Existing SLoot is moved to `ue4ss/SLoot-backups`. Valid language/key preferences migrate; custom files remain in the backup.
+
+Candidate removal is reversible: select the game folder, choose Remove / Backup, confirm, and the installer moves only the recognized SLoot folder into `ue4ss/SLoot-backups`. To restore a backup, exit the game, move the current SLoot folder out of Mods, then move the chosen backup to `Mods/LutMaster`.
+
+GitHub Actions build/tests use a Windows runner and pinned official checkout/artifact actions. Pull request runs only test; an explicit manual workflow run on main produces the unsigned review artifact. Signing and release are separate, disabled until review and approval.
+
+## Code signing policy
+
+[Draft code signing policy](CODE_SIGNING.md) · [Draft privacy notice for voluntary bug reports](PRIVACY.md)
+
+There is no approved signing certificate or active SignPath integration at this time. The previous installer remains on hold. The code signing policy is a draft for maintainer review and prospective SignPath Foundation application.

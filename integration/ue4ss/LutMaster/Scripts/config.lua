@@ -1,6 +1,6 @@
 -- LutMaster configuration (standalone UE4SS mod, zero third-party mod dependencies)
 return {
-    language = "en",
+    language = "ru",
     modules = {
         safe_route = true,
         loot_scan = true,
@@ -37,8 +37,6 @@ return {
         use_hold_ms = 1000,
         reserve_kg = 3,
         targets = {ammo=120, medkit=5, bandage=8},
-        max_height_m = 2.4,
-        line_of_sight = true,
         ignore_own_drops = true,
         excluded = {}, -- category or exact texture name
         ground_kg = {}, -- verified total mass by PresetItemContainerPrototypeID

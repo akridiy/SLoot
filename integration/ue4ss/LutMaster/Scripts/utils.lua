@@ -1,6 +1,7 @@
 -- Shared safe UE4SS helpers for LutMaster
 local UEHelpers = require("UEHelpers")
 local M = {}
+local bug=require("bug_report")
 local pending = false
 
 function M.finite(value)
@@ -44,6 +45,7 @@ function M.with_player_pawn(tag, fn)
     pending = true
     local scheduled, scheduleError = pcall(function()
         ExecuteInGameThread(function()
+            local token=bug.begin("player-action")
             local ok, err = pcall(function()
                 local controller = UEHelpers.GetPlayerController()
                 if not controller or not controller:IsValid() then
@@ -57,12 +59,14 @@ function M.with_player_pawn(tag, fn)
                 end
                 fn(controller, pawn)
             end)
+            bug.finish(token,ok,err)
             pending = false
             if not ok then M.feedback(tag, "game action error: " .. tostring(err)) end
         end)
     end)
     if not scheduled then
         pending = false
+        bug.error("schedule",scheduleError)
         M.feedback(tag, "scheduling error: " .. tostring(scheduleError))
     end
 end

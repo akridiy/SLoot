@@ -77,51 +77,19 @@ end
 
 local opt=config.loot_options
 local rules=require("loot_rules")
-local function flying(pawn)
-    local movement=unwrap(try(function() return pawn.CharacterMovement end))
-        or unwrap(try(function() return pawn:GetMovementComponent() end))
-    if not movement then return false end
-    return try(function() return movement.MovementMode end)==5
-        or try(function() return movement:IsFlying() end)==true
-end
-
--- The origin of a loose pickup may be embedded in the floor or tabletop.
--- Ignore only the player and pickup. A failed trace never authorizes pickup.
-local function clear_pickup_path(pawn,actor,a,b)
-    local lib=require("UEHelpers").GetKismetSystemLibrary()
-    local color={R=0,G=0,B=0,A=0}
-    local start={X=a.X,Y=a.Y,Z=a.Z+math.min(65,math.max(0,tonumber(pawn.BaseEyeHeight) or 45))}
-    local finish={X=b.X,Y=b.Y,Z=b.Z+10}
-    return lib:LineTraceSingle(pawn,start,finish,0,false,{pawn,actor},0,{},true,color,color,0)==false
-end
-
-local function reachable(pawn,actor,radius,controller,body,manual_pickup)
+-- Loot range is a sphere, including rooms above and below the player.
+-- Recheck positions before each interaction because queued actors can move.
+local function reachable(pawn,actor,radius)
     if not valid(actor) or not valid(pawn) then return false,"invalid" end
     local within=try(function()
         local a,b=pawn:K2_GetActorLocation(),actor:K2_GetActorLocation()
         local x,y,z=a.X-b.X,a.Y-b.Y,a.Z-b.Z
-        if x*x+y*y+z*z>(radius*100)^2 then return "distance" end
-        -- A flying player can be several metres above the ground. Still require
-        -- a clear sight line to every target below, including during transfer.
-        if math.abs(z)>opt.max_height_m*100 then
-            if z<0 or not flying(pawn) then return "height" end
-        elseif not opt.line_of_sight then return "ok" end
-        local pc=controller or pawn:GetController()
-        if not valid(pc) then return "controller" end
-        if pc:LineOfSightTo(actor,{X=0,Y=0,Z=0},false)==true then return "ok" end
-        -- A low obstacle can obscure a ragdoll from the camera. Retry from
-        -- the player's capsule centre, never from beyond an intervening wall.
-        if body and math.abs(z)<=opt.max_height_m*100 and x*x+y*y<=1500^2
-            and pc:LineOfSightTo(actor,{X=a.X,Y=a.Y,Z=a.Z},false)==true then return "ok" end
-        if manual_pickup and math.abs(z)<=opt.max_height_m*100 and x*x+y*y<=1500^2
-            and clear_pickup_path(pawn,actor,a,b) then return "pickup_path" end
-        return "sight"
+        return x*x+y*y+z*z <= (radius*100)^2
     end)
-    return within=="ok" or within=="pickup_path",within or "unknown"
+    if within then return true,"ok" end
+    return false,within==false and "distance" or "unknown"
 end
-function M.reachable(pawn,actor,radius,controller)
-    return reachable(pawn,actor,radius,controller,true)
-end
+M.reachable=reachable
 
 local own_drops={}
 local function own(pawn,actor,id)
@@ -197,7 +165,7 @@ local function bind(pawn,inv,body)
 end
 
 local function open_body_menu(controller, pawn, body)
-    if not reachable(pawn,body.actor,100,controller,true) then return false end
+    if not reachable(pawn,body.actor,100) then return false end
     local ic = get_container_interaction(body)
     if not valid(ic) then
         print("[LutMasterAutoLoot] missing ItemContainerInteractionComponent on " .. tostring(body.id) .. "\n")
@@ -241,21 +209,11 @@ local function poll_for_inventory(controller, attempts_left, on_ready, on_fail)
 end
 
 function M.find_nearby_bodies(pawn, radius_m, controller)
-    local r = radius_m or (config.loot_radius_uu and (config.loot_radius_uu / 100)) or 15
+    local r = radius_m or (config.loot_radius_uu and (config.loot_radius_uu / 100)) or 100
     if r < 5 then r = 5 elseif r > 100 then r = 100 end
     local res = corpses.inspect(pawn, r)
     if not res then return {}, 0, 0 end
-    local list,blocked={}
-    for _,body in ipairs(res.bodies or {}) do
-        local ok,reason=reachable(pawn,body.actor,r,controller,true)
-        if ok then list[#list+1]=body
-        elseif not blocked then blocked={reason=reason,distance=body.distance,dz=body.dz} end
-    end
-    if blocked and #list==0 then
-        print(string.format("[LutMasterCorpse] blocked=%s distance=%.1fm dz=%.1fm count=%d\n",
-            blocked.reason,blocked.distance,blocked.dz,#res.bodies))
-    end
-    return list,res.nearby or 0,res.unknown or 0,blocked
+    return res.bodies or {},res.nearby or 0,res.unknown or 0
 end
 
 -- The panel only needs the player's inventory. A nearby loot source is optional.
@@ -528,7 +486,7 @@ local function switch_body(controller, pawn, body, current, ready)
         -- A successful OpenLootMenu can leave the backpack visible without opening
         -- the requested body's loot. Try the native interact event once, then
         -- still require the same owner/grid confirmation before exposing items.
-        if n == 4 and reachable(pawn,body.actor,100,controller,true)
+        if n == 4 and reachable(pawn,body.actor,100)
             and corpses.is_dead(body.actor)==true then
             local ic=get_container_interaction(body)
             if valid(ic) then
@@ -658,7 +616,7 @@ function M.collect_bodies(controller, pawn, radius_m, mode, original, current, d
     local bodies = M.find_nearby_bodies(pawn,radius_m,controller)
     if original and original.stash then
         local stash=M.stash(pawn)
-        bodies=stash and stash.id==original.id and reachable(pawn,stash.actor,radius_m,controller)
+        bodies=stash and stash.id==original.id and reachable(pawn,stash.actor,radius_m)
             and (mode=="raid" or mode=="scan" or mode=="selected") and {stash} or {}
     end
     if single and not (original and original.stash) then
@@ -705,7 +663,7 @@ function M.collect_bodies(controller, pawn, radius_m, mode, original, current, d
         local body=bodies[i]
         local function collect(inv)
             if not current() then return end
-            if not inv or not reachable(pawn,body.actor,radius_m,controller,true) then
+            if not inv or not reachable(pawn,body.actor,radius_m) then
                 -- Skip a rejected body without running a transfer against the previous grid.
                 if i<#bodies and active_inv(controller) then
                     ExecuteWithDelay(40,function() ExecuteInGameThread(function() step(i+1) end) end)
@@ -909,6 +867,10 @@ end
 -- Classify only visible assets; a mixed or unknown container stays in All.
 local function ground_category(low,asset)
     local function classify(value)
+        -- Loose artifacts use SingleClickComponent and often have no mesh path.
+        if value:find("bp_%a?art[ie]fact%w*_c") or has_any_word(value,{"/artifacts/","/artefacts/"}) then
+            return "artifact"
+        end
         if has_any_word(value,{"/weapons/","/weapon/","/attachments/","/standard/weapons/"}) then return "weapon" end
         if has_any_word(value,{"/ammo/","/ammunition/","ammo_","_ammo","bullet","cartridge","shell"}) then return "ammo" end
         if has_any_word(value,{"/food/","/medicine/","/meds/","medkit","med_kit","bandage","antirad","anti_rad","bread","sausage","water","vodka","beer","energy_drink","energydrink","nonstop","canned","conserv","healthbox"}) then return "supplies" end
@@ -1004,13 +966,8 @@ function M.find_ground_weapons(pawn, radius_m, ammo_only, controller, manual_req
         end
         if not pos or type(pos.X) ~= "number" then return end
         local rejected
-        if dist>max_m then rejected="distance"
-        elseif not manual_request and own(pawn,actor,id) then rejected="own_drop"
-        else
-            local ok,why=reachable(pawn,actor,max_m,controller,false,manual_request and category)
-            if not ok then rejected=why
-            elseif why=="pickup_path" then record_near(actor,comp_name,kind,dist,"clear:"..category) end
-        end
+        if not (dist<=max_m) then rejected="distance"
+        elseif not manual_request and own(pawn,actor,id) then rejected="own_drop" end
         if not rejected then
             seen[id] = true
             results[#results + 1] = { actor = actor, ic = ic, id = id, distance = dist, class_name = ac, kind = kind, ammo=ammo, category=category, asset=asset, unload = ammo_only==true and not ammo }
@@ -1043,7 +1000,13 @@ function M.find_ground_weapons(pawn, radius_m, ammo_only, controller, manual_req
             tostring(cls(cur_t)), tostring(cls(t_ow)),
             short_actor_name(valid(t_ow) and (try(function() return t_ow:GetFullName() end) or "") or "")))
     end
-    table.sort(results, function(a, b) return a.distance < b.distance end)
+    -- Artifact inspection can close the backpack. Finish loose items first.
+    table.sort(results, function(a,b)
+        if manual_request and (a.category=="artifact")~=(b.category=="artifact") then
+            return b.category=="artifact"
+        end
+        return a.distance<b.distance
+    end)
     for i_r = 1, math.min(#results, 5) do
         local r = results[i_r]
         if (r.distance or 999) <= 4.5 then
@@ -1097,6 +1060,25 @@ local function redraw_backpack(inv)
     end
 end
 
+-- Speed up only the running player montage. Seeking or stopping it can
+-- skip the inventory notify. No animation asset or global time scale changes.
+local function fast_artifact_montage(pawn,previous)
+    local mesh=pawn.Mesh
+    if not valid(mesh) then return end
+    local anim=mesh:GetAnimInstance()
+    if not valid(anim) then return end
+    local montage=anim:GetCurrentActiveMontage()
+    if not valid(montage) then return end
+    local name=montage:GetFullName():lower()
+    if not name:find("/interactables/artifactpickup/mg_fp_player_",1,true)
+        and not name:find("/inspectartifact/mg_fp_",1,true) then return end
+    if name~=previous then
+        anim:Montage_SetPlayRate(montage,100.0)
+        print("[LutMasterArtifact] fast "..name.."\n")
+    end
+    return name
+end
+
 local function collect_ground_pass(controller, pawn, radius_m, ammo_only, on_done, is_current, source, manual_all, seen)
     local inv = active_inv(controller)
     if not inv then on_done(0, 0, nil, "closed"); return end
@@ -1112,6 +1094,7 @@ local function collect_ground_pass(controller, pawn, radius_m, ammo_only, on_don
     local saved = unwrap(try(function() return pawn:GetInteractionTarget() end))
     local saved_id = saved and try(function() return saved:GetFullName() end)
     local sent, switched, requested = 0, nil, {}
+    local artifact_started=false
     local function restore_target()
         if not switched or not valid(pawn) then return end
         local target = unwrap(try(function() return pawn:GetInteractionTarget() end))
@@ -1185,9 +1168,22 @@ local function collect_ground_pass(controller, pawn, radius_m, ammo_only, on_don
             #items, sent, tostring(before), tostring(after), n, refresh))
         on_done(#items, sent, delta, increased and "updated" or "unconfirmed")
     end
-    local function step(i)
+    local function step(i,retry)
         if not current() then restore_target(); return end
-        if i <= #items and try(function() return inv:IsVisible() end) ~= true then
+        -- Native artifact interaction can dismiss the backpack. Only continue
+        -- the player's explicit artifact queue, still bound to the same session.
+        local it=items[i]
+        local artifact=it and manual_all and it.category=="artifact"
+        local visible=valid(inv) and try(function() return inv:IsVisible() end)==true
+        if not visible and artifact_started then
+            while it and it.category~="artifact" do i=i+1;it=items[i] end
+            artifact=it~=nil
+            if not it then
+                restore_target()
+                on_done(#items,sent,nil,"closed")
+                return
+            end
+        elseif it and not visible then
             restore_target()
             if sent>0 then verify(1) else on_done(#items, 0, nil, "closed") end
             return
@@ -1197,18 +1193,24 @@ local function collect_ground_pass(controller, pawn, radius_m, ammo_only, on_don
             if sent == 0 then on_done(#items, 0, nil, budget.reason or "skipped") else verify(1) end
             return
         end
-        local it = items[i]
         -- Never take from the open corpse grid while interacting with a world item.
         if next(rules.excluded) or next(opt.excluded) then budget.reason="excluded" end
-        local mass=M.ground_mass(it)
-        if valid(it.actor) and valid(it.ic) and reachable(pawn,it.actor,radius_m,controller,false,manual_all and it.category)
+        local live=valid(it.actor) and valid(it.ic)
+        local mass=live and not manual_all and M.ground_mass(it)
+        local accessible,why=false,"invalid"
+        if live then accessible,why=reachable(pawn,it.actor,radius_m) end
+        if artifact and live and valid(try(function() return it.actor:GetAttachParentActor() end)) then
+            accessible,why=false,"attached"
+        end
+        if accessible
            and (manual_all or not own(pawn,it.actor,it.id)) and not next(rules.excluded) and not next(opt.excluded)
-           and (not saved_id or try(function() return it.ic:GetFullName() end) ~= saved_id)
+           and (artifact or not saved_id or try(function() return it.ic:GetFullName() end) ~= saved_id)
            and (manual_all or rules.reserve(budget,mass)) then
             local old_delay = try(function() return pawn.ObjectInteractDelay end)
             if old_delay ~= nil then pcall(function() pawn.ObjectInteractDelay = 0.0 end) end
             pcall(function() pawn:EnableInteractions() end)
             local set, result = pcall(function() return pawn:SetInteractionTarget(it.ic) end)
+            why="target"
             if set and result ~= false then
                 switched = try(function() return it.ic:GetFullName() end)
                 local ok, response
@@ -1221,12 +1223,44 @@ local function collect_ground_pass(controller, pawn, radius_m, ammo_only, on_don
                 if ok and response ~= false then
                     sent = sent + 1
                     requested[it.id] = true
+                    if artifact then artifact_started=true end
+                    why="sent"
+                else
+                    why=ok and "rejected" or "error"
                 end
             end
             if old_delay ~= nil then pcall(function() pawn.ObjectInteractDelay = old_delay end) end
         end
         -- Explicit manual ground collection is handled by the game's own pickup
         -- capacity. Smart-weight limits are still enforced for automatic loot.
+        if artifact then
+            print(string.format("[LutMasterArtifact] %d/%d %s result=%s visible=%s retry=%d\n",
+                i,#items,it.class_name,why,tostring(visible),retry or 0))
+            if requested[it.id] then
+                -- Artifact inspection attaches the actor to the player. Sending
+                -- another interaction during that animation drops the command.
+                local checks,playing=0,nil
+                local function wait_for_release()
+                    if not current() then restore_target();return end
+                    playing=try(function() return fast_artifact_montage(pawn,playing) end)
+                    local inspecting=try(function() return pawn:IsInspectingArtifact() end)==true
+                    local held=valid(it.actor) and valid(try(function() return it.actor:GetAttachParentActor() end))
+                    if checks<6 or ((held or inspecting or playing) and checks<58) then
+                        checks=checks+1
+                        later(checks<=6 and 25 or 90,wait_for_release)
+                    else
+                        later(140,function() step(i+1) end)
+                    end
+                end
+                wait_for_release()
+                return
+            elseif (retry or 0)<2 and (why=="target" or why=="rejected") then
+                -- Retry only an unsent or explicitly rejected command, never
+                -- an accepted interaction waiting for the inventory to refresh.
+                later(300,function() step(i,(retry or 0)+1) end)
+                return
+            end
+        end
         later(35, function() step(i+1) end)
     end
     step(1)

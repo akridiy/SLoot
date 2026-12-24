@@ -63,9 +63,10 @@ function M.inspect(pawn,meters)
     return found
 end
 function M.report(pawn)
-    local z=M.inspect(pawn,15)
+    local radius=require("config").loot_options.radius or 100
+    local z=M.inspect(pawn,radius)
     if not z then print("[LutMasterCorpse] native actor list unavailable\n");return end
-    print(string.format("[LutMasterCorpse] radius=15m nearby=%d dead=%d unknown=%d complete=%s\n",
-       z.nearby,#z.bodies,z.unknown,tostring(z.complete)))
+    print(string.format("[LutMasterCorpse] radius=%dm nearby=%d dead=%d unknown=%d complete=%s\n",
+       radius,z.nearby,#z.bodies,z.unknown,tostring(z.complete)))
 end
 return M

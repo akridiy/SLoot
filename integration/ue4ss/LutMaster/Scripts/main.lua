@@ -1,4 +1,6 @@
 -- LutMaster: UE4SS keyboard entry points (standalone, no third-party mod dependencies).
+local bug = require("bug_report")
+bug.init("SLoot","0.3.3-alpha","https://windeo.pro/stalker-mod-bug-report/index.php")
 local config = require("config")
 local preferences = require("preferences")
 local safe_route = require("safe_route")
@@ -12,10 +14,10 @@ local keys = config.hotkeys or {}
 local function bind(key, label, action)
     local ok, err = pcall(RegisterKeyBind, key, function()
         utils.feedback(label, "pressed")
-        local called, why = pcall(action)
+        local called, why = pcall(bug.wrap, "hotkey", action)
         if not called then utils.feedback(label, "handler error: " .. tostring(why)) end
     end)
-    if not ok then utils.feedback(label, "registration error: " .. tostring(err)) end
+    if not ok then bug.error("key-registration",err); utils.feedback(label, "registration error: " .. tostring(err)) end
 end
 
 if config.modules.safe_route then
@@ -39,6 +41,9 @@ if config.modules.loot_scan then
 end
 
 panel.start()
+if type(RegisterConsoleCommandHandler)=="function" then
+    pcall(RegisterConsoleCommandHandler,"slootreport",function(_,args,ar) ar:Log(bug.info()); return true end)
+end
 if Key.R and type(RestartCurrentMod)=="function" then
     local pending=false
     RegisterKeyBind(Key.R,{ModifierKey.CONTROL,ModifierKey.SHIFT},function()
