@@ -1,0 +1,4 @@
+integration/ue4ss/LutMaster/** -text
+tools/installer/payload.sha256 text eol=lf
+.github/workflows/*.yml text eol=lf
+.gitignore text eol=lf

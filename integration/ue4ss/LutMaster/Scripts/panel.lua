@@ -1,4 +1,5 @@
 -- LutMaster native inventory page. No viewport overlay, cursor or input-mode changes.
+local bug=require("bug_report")
 local config = require("config")
 local prefs=require("preferences")
 local native_inventory = require("native_inventory")
@@ -21,24 +22,31 @@ local current_status = {"",""}
 local game_font
 local recent_inventory
 local ru = config.language == "ru"
-local function tr(en, localized) return ru and localized or en end
+local zh_cn = require("locale_zh")
+local function tr(en, localized)
+    if config.language == "zh" then return zh_cn[en] or en end
+    return ru and localized or en
+end
 function M.category(row)
     return tr(row.category_en,row.category_ru) or tr("Item","Предмет")
 end
 
--- UMG expects linear RGB. Match the near-black inventory, warm type and amber gauges.
+-- SCraft's shared visual language: warm neutral metal, pale text, gold actions.
+-- UMG expects linear RGB; use the same sRGB conversion as SCraft/ac_view.lua.
+local function ink(hex,alpha)
+    local function channel(i)
+        local c=tonumber(hex:sub(i,i+1),16)/255
+        return c<=.04045 and c/12.92 or ((c+.055)/1.055)^2.4
+    end
+    return {R=channel(1),G=channel(3),B=channel(5),A=alpha or 1}
+end
 local theme = {
-    bg={R=.005,G=.0045,B=.004,A=1}, edge={R=.099,G=.086,B=.063,A=1},
-    edge_soft={R=.049,G=.042,B=.031,A=1}, cap={R=.018,G=.015,B=.012,A=1},
-    rail={R=.023,G=.020,B=.017,A=1}, raised={R=.039,G=.034,B=.027,A=1},
-    slot_bg={R=.011,G=.010,B=.009,A=1}, slot_edge={R=.056,G=.050,B=.035,A=1},
-    text={R=.73,G=.70,B=.57,A=1}, dim={R=.425,G=.406,B=.32,A=1},
-    amber={R=.94,G=.365,B=.012,A=1}, gauge={R=.59,G=.19,B=.003,A=1},
-    empty={R=.017,G=.017,B=.017,A=1}, muted={R=.24,G=.228,B=.18,A=1},
-    sel_bg={R=.275,G=.096,B=.004,A=.47}, dump={R=.18,G=.023,B=.014,A=1},
-    selected={R=.026,G=.079,B=.069,A=1}, active_line={R=.23,G=.49,B=.37,A=1},
-    take_hi={R=.11,G=.055,B=.014,A=1}, danger={R=.7,G=.092,B=.048,A=1},
-    clear={R=0,G=0,B=0,A=0}
+    bg=ink("151613"), edge=ink("48463e"), edge_soft=ink("36352e"), cap=ink("31312c"),
+    rail=ink("2b2a25"), raised=ink("393731"), slot_bg=ink("11120f"), slot_edge=ink("46443a"),
+    text=ink("efe8d6"), dim=ink("bcb6a6"), amber=ink("ffbc49"), gauge=ink("bf8833"),
+    empty=ink("20201b"), muted=ink("918e83"), sel_bg=ink("513a1a",.78), dump=ink("44251c"),
+    selected=ink("513a1a"), active_line=ink("ffbc49"), take_hi=ink("513a1a"), danger=ink("f38a60"),
+    clear=ink("000000",0)
 }
 
 local function get(fn)
@@ -93,11 +101,59 @@ local function rectangle(outer, canvas, x,y,w,h,color,z)
     local slot=position(canvas,b,x,y,w,h,z)
     return b,slot
 end
+-- Only use textures present in the original game. Failure leaves the existing
+-- rectangular backdrop visible, never prevents opening or intercepts clicks.
+local function skin_texture(outer,canvas,key,x,y,w,h,opacity,z)
+    local cache=refs.skin_textures
+    if not cache then cache={}; refs.skin_textures=cache end
+    local asset=cache[key]
+    if asset==false then return end
+    if not valid(asset) then
+        local path="/Game/GameLite/FPS_Game/UIRemaster/UITextures/Inventory/"..key.."."..key:match("[^/]+$")
+        asset=get(function()
+            local t=StaticFindObject(path)
+            if cls(t)=="Texture2D" then return t end
+            if type(LoadAsset)=="function" then
+                local loaded=LoadAsset(path)
+                if cls(loaded)=="Texture2D" then return loaded end
+            end
+        end)
+        cache[key]=asset or false
+        if not asset then return end
+    end
+    local image
+    local ok,slot=pcall(function()
+        image=create("Image",outer)
+        image:SetVisibility(3) -- HitTestInvisible
+        image:SetBrushFromTexture(asset,false)
+        image:SetRenderOpacity(opacity)
+        return position(canvas,image,x,y,w,h,z)
+    end)
+    if ok then return slot end
+    if valid(image) then pcall(function() image:RemoveFromParent() end) end
+end
+function M.skin_frame(outer,canvas,x,y,w,h,header)
+    local dir="Inventory/T_inventory_background_"
+    local body=skin_texture(outer,canvas,dir.."center_for_tile",x+8,y+header,w-16,h-header-12,.52,2)
+    local l=skin_texture(outer,canvas,dir.."left",x,y+header,8,h-header-12,.88,2)
+    local r=skin_texture(outer,canvas,dir.."right",x+w-8,y+header,8,h-header-12,.88,2)
+    local bottom=skin_texture(outer,canvas,dir.."bottom",x,y+h-12,w,12,.90,2)
+    skin_texture(outer,canvas,dir.."title",x,y,w,header,.72,3)
+    return function(height)
+        -- Only our own decoration resizes. No native inventory widgets change.
+        local body_h=math.max(1,height-header-12)
+        for _,entry in ipairs({{body,w-16},{l,8},{r,8}}) do
+            if valid(entry[1]) then pcall(function() entry[1]:SetSize({X=entry[2],Y=body_h}) end) end
+        end
+        if valid(bottom) then pcall(function() bottom:SetPosition({X=x,Y=y+height-12}) end) end
+    end
+end
+
 local function style_label(t,value,size,color, wrap)
     t:SetText(FText(value))
     t:SetColorAndOpacity({SpecifiedColor=color,ColorUseRule=0})
     local font=t.Font
-    if font then pcall(function()
+    if font and config.language~="zh" then pcall(function()
         local face=size>=13 and refs.heading or refs.body_face
         if face and valid(face.FontObject) then
             t.Font.FontObject=face.FontObject
@@ -127,7 +183,7 @@ end
 local function dress_button(outer,canvas,b,x,y,w,h,color)
     if color==theme.clear or not refs.trims then return end
     if w>=100 and h>=30 then
-        local trim=rectangle(outer,canvas,x+8,y+h-3,w-16,2,theme.edge,10)
+        local trim=rectangle(outer,canvas,x+2,y+h-3,w-4,2,theme.edge,10)
         refs.trims[b]=trim
         if (w==244 and h>=40) or (y==372 and h==40) then
             local style=get(function() return inventory.ButtonTakeAllItems.WidgetStyle end)
@@ -186,6 +242,7 @@ local function close(audible,keep_source)
     local was_open=opened
     opened=false
     if not keep_source then autoloot.clear_source() end
+    if refs.collect_report then bug.finish(refs.collect_report,true); refs.collect_report=nil end
     busy=false
     slider_poll_gen = slider_poll_gen + 1
     game_font=nil
@@ -367,12 +424,13 @@ local function refresh_actions()
     enable(refs.run_button,refs.run,eligible)
     local unloadable=preview("unload")
     enable(refs.unload,refs.unload_label,unloadable and not opt.smart_weight and not opt.limit_weight,theme.rail)
-    local here=refs.source and not refs.source.stash and autoloot.reachable(current_pawn,refs.source.actor,loot_radius,current_controller)
+    local here=refs.source and not refs.source.stash and autoloot.reachable(current_pawn,refs.source.actor,loot_radius)
     enable(refs.dump_btn,refs.dump_lbl,here,theme.dump)
     enable(refs.basic_dump,refs.basic_dump_text,here,theme.dump)
     local active=here and autoloot.current_body(current_pawn,inventory)
     local dump_here=active and refs.source.id==active.id
     refs.dump_available=dump_here and true or false
+    refs.layout_drop(refs.dump_available)
     set_button_visible(refs.dump_btn,dump_here and not refs.editing and not refs.ground_menu)
     set_button_visible(refs.basic_dump,dump_here and not refs.ground_menu)
     refs.dump_note:SetVisibility(dump_here and not refs.ground_menu and not refs.drop_menu and 3 or 1)
@@ -555,6 +613,7 @@ apply_radius_value = function(val, silent)
     local r = math.max(5, math.min(100, math.floor((tonumber(val) or loot_radius) + 0.5)))
     if r == loot_radius then return end
     loot_radius = r
+    config.loot_options.radius=r
     if valid(refs.radius_label) then
         refs.radius_label:SetText(FText(string.format(tr("%d m","%d м"), loot_radius)))
     end
@@ -579,7 +638,7 @@ local function poll_slider(gen, missed)
     if not valid(current_controller) or not valid(current_pawn) then close(); return end
     if not active_screen(inventory, current_controller) then
         missed = (missed or 0) + 1
-        if missed >= 3 and (not busy or missed>=10) then
+        if missed >= 3 and (not busy or missed>=(refs.ground_grace or 10)) then
             local fresh = find_inventory(current_controller)
             local ctrl, pwn, status = current_controller, current_pawn, current_status
             local advanced=refs.advanced
@@ -626,9 +685,8 @@ end
 read_gallery = function()
     local scan_r = math.min(100, math.max(40, loot_radius * 2))
     radar_scan_r = scan_r
-    local found,_,_,blocked=autoloot.find_nearby_bodies(current_pawn,scan_r,current_controller)
+    local found=autoloot.find_nearby_bodies(current_pawn,scan_r,current_controller)
     radar_bodies=found
-    refs.blocked=blocked
     local bodies = refilter_bodies()
     refs.context:SetText(FText(string.format(tr("Bodies  %d","Тел  %d"),#bodies)))
     local snapshot=native_inventory.loot(inventory)
@@ -857,7 +915,12 @@ local function collect(mode,caption,plan,is_current)
     end
     busy=true
     M.result(caption,mode=="scan" and tr("Reading…","Осмотр…") or tr("Collecting…","Сбор…"))
-    autoloot.collect_bodies(current_controller,current_pawn,loot_radius,mode,original,is_current,function(bodies,moved,total,batch,records)
+    local session=refs
+    local token=bug.begin("collect-"..mode)
+    session.collect_report=token
+    local ok,err=pcall(autoloot.collect_bodies,current_controller,current_pawn,loot_radius,mode,original,is_current,function(bodies,moved,total,batch,records)
+        bug.finish(token,true)
+        if session.collect_report==token then session.collect_report=nil end
         if not is_current() then return end
         busy=false
         if moved>0 then signal("pickup") end
@@ -881,6 +944,12 @@ local function collect(mode,caption,plan,is_current)
         else refs.records=nil end
         keep_panel_open(caption,result,true)
     end,plan,refs.single and mode~="scan" and mode~="selected")
+    if not ok then
+        bug.finish(token,false,err)
+        if session.collect_report==token then session.collect_report=nil end
+        busy=false
+        error(err,0)
+    end
 end
 
 local function weight_meter(outer)
@@ -922,7 +991,7 @@ local function weight_meter(outer)
     end
 end
 
-local function style_input(box)
+local function style_input(box,size)
     -- Only touch this new input's own style. Never recolor the game's inventory.
     pcall(function() box:SetForegroundColor(theme.text) end)
     pcall(function()
@@ -934,16 +1003,19 @@ local function style_input(box)
     pcall(function()
         local f=box.WidgetStyle.TextStyle.Font
         if valid(game_font) then f.FontObject=game_font end
-        f.Size=12
+        f.Size=size or 12
     end)
 end
 
-local BW,BH=406,424
+local BASIC_PAD=40
+local BW,BH=478+2*BASIC_PAD,560
 local function ground_menu_buttons(outer,canvas,x,y,w)
     local controls={}
+    local basic=canvas==refs.basic
+    local height,gap=basic and 52 or 34,basic and 10 or 4
     for i,entry in ipairs({{"all",tr("All","Всё")},{"weapon",tr("Weapons","Оружие")},{"supplies",tr("Supplies","Припасы")},{"ammo",tr("Ammo","Патроны")}}) do
         local mode=entry[1]
-        local b,l=button(outer,canvas,x+((i-1)%2)*(w+6),y+math.floor((i-1)/2)*38,w,34,entry[2],function() refs.take_ground(mode) end,theme.rail,12)
+        local b,l=button(outer,canvas,x+((i-1)%2)*(w+6),y+math.floor((i-1)/2)*(height+gap),w,height,entry[2],function() refs.take_ground(mode) end,theme.rail,basic and 14 or 12)
         controls[#controls+1]={b=b,l=l,mode=mode,title=entry[2]};set_button_visible(b,false)
     end
     return controls
@@ -955,9 +1027,11 @@ end
 
 local function drop_menu_buttons(outer,canvas,x,y,w)
     local controls={}
+    local basic=canvas==refs.basic
+    local height,gap=basic and 52 or 34,basic and 10 or 4
     for i,entry in ipairs({{"junk",tr("Junk","Хлам")},{"ammo",tr("Unneeded ammo","Ненужные патроны")},{"broken",tr("Broken guns","Сломанное оружие")},{"surplus",tr("Extra supplies","Излишки припасов")},{"body_all",tr("Whole backpack","Весь рюкзак")}}) do
         local mode=entry[1]
-        local b,l=button(outer,canvas,x+((i-1)%2)*(w+6),y+math.floor((i-1)/2)*38,w,34,entry[2],function() refs.drop_select(mode) end,theme.rail,10)
+        local b,l=button(outer,canvas,x+((i-1)%2)*(w+6),y+math.floor((i-1)/2)*(height+gap),w,height,entry[2],function() refs.drop_select(mode) end,theme.rail,basic and 14 or 10)
         controls[#controls+1]={b=b,l=l,mode=mode,title=entry[2]};set_button_visible(b,false)
     end
     return controls
@@ -968,28 +1042,29 @@ local function build_basic(outer,host)
     position(host,page,0,0,BW,BH,1)
     rectangle(outer,page,0,0,BW,BH,theme.edge,0)
     rectangle(outer,page,2,2,BW-4,BH-4,theme.bg,1)
-    rectangle(outer,page,2,2,BW-4,49,theme.cap,2)
-    rectangle(outer,page,18,50,103,3,theme.gauge,4)
-    label(outer,page,18,12,164,32,tr("AUTOLOOT","АВТОЛУТ"),19,theme.text)
-    button(outer,page,184,8,157,35,tr("Advanced","Дополнительно"),function() refs.view(true) end,theme.rail,12)
-    refs.basic_close=button(outer,page,351,7,44,37,"×",function() close(true) end,theme.rail,22)
-    label(outer,page,19,69,166,26,tr("Backpack","Вес рюкзака"),13,theme.dim)
-    local weight=label(outer,page,182,65,205,30,"",16,theme.text)
+    rectangle(outer,page,2,2,BW-4,62,theme.cap,2)
+    skin_texture(outer,page,"Inventory/T_inventory_background_bottom",2,BH-14,BW-4,12,.90,2)
+    rectangle(outer,page,BASIC_PAD,63,128,3,theme.amber,4)
+    label(outer,page,BASIC_PAD,7,188,47,tr("AUTOLOOT","АВТОЛУТ"),23,theme.text)
+    button(outer,page,BASIC_PAD+202,10,208,44,tr("Advanced","Дополнительно"),function() refs.view(true) end,theme.rail,15)
+    refs.basic_close=button(outer,page,BASIC_PAD+422,10,56,44,"×",function() close(true) end,theme.rail,22)
+    label(outer,page,BASIC_PAD,80,224,33,tr("Backpack","Вес рюкзака"),16,theme.dim)
+    local weight=label(outer,page,BASIC_PAD+230,76,248,38,"",19,theme.text)
     pcall(function() weight:SetJustification(2) end)
     local bars={}
     for i=1,5 do
-        local x=19+(i-1)*74
-        rectangle(outer,page,x,100,72,7,theme.empty,4)
+        local x=BASIC_PAD+(i-1)*96
+        rectangle(outer,page,x,122,94,9,theme.empty,4)
         local fill=create("Border",outer)
         fill:SetVisibility(3); fill:SetBrushColor(theme.gauge)
-        bars[i]=position(page,fill,x,101,72,5,5)
+        bars[i]=position(page,fill,x,123,94,7,5)
     end
-    label(outer,page,19,128,172,26,tr("Weight limit, kg","Брать до, кг"),14,theme.text)
+    label(outer,page,BASIC_PAD,155,210,35,tr("Weight limit, kg","Брать до, кг"),17,theme.text)
     local input=create("EditableTextBox",outer)
-    style_input(input)
+    style_input(input,16)
     input:SetVisibility(0)
     pcall(function() input:SetJustification(1); input.SelectAllTextWhenFocused=true end)
-    position(page,input,242,119,96,39,9)
+    position(page,input,BASIC_PAD+286,146,128,50,9)
     pcall(function() input:SetHintText(FText(tr("kg","кг"))) end)
     local last
     local function step(delta)
@@ -1000,24 +1075,30 @@ local function build_basic(outer,host)
         opt.limit_weight=true
         refs.refresh()
     end
-    local less=button(outer,page,194,119,40,39,"−",function() step(-1) end,theme.rail,15)
-    local more=button(outer,page,346,119,40,39,"+",function() step(1) end,theme.rail,15)
-    refs.basic_best,refs.basic_best_text=button(outer,page,19,179,368,52,tr("TAKE BEST LOOT","ВЗЯТЬ ЛУЧШЕЕ"),function()
+    local less=button(outer,page,BASIC_PAD+222,146,54,50,"−",function() step(-1) end,theme.rail,19)
+    local more=button(outer,page,BASIC_PAD+424,146,54,50,"+",function() step(1) end,theme.rail,19)
+    refs.basic_best,refs.basic_best_text=button(outer,page,BASIC_PAD,218,478,64,tr("TAKE BEST LOOT","ВЗЯТЬ ЛУЧШЕЕ"),function()
         if refs.nearby then refs.pick_body(refs.nearby,true) else refs.take_best() end
-    end,theme.take_hi,14)
-    local detail=label(outer,page,19,237,368,25,"",12,theme.dim)
+    end,theme.take_hi,18)
+    local detail=label(outer,page,BASIC_PAD,292,478,58,"",15,theme.dim,true)
     refs.basic_detail=detail
-    refs.basic_ground,refs.basic_ground_text=button(outer,page,19,270,368,42,tr("TAKE FROM GROUND","ВЗЯТЬ С ЗЕМЛИ"),function()
+    refs.basic_ground,refs.basic_ground_text=button(outer,page,BASIC_PAD,357,478,54,tr("TAKE FROM GROUND","ВЗЯТЬ С ЗЕМЛИ"),function()
         refs.toggle_ground_menu()
-    end,theme.raised,13)
-    refs.basic_ground_choices=ground_menu_buttons(outer,page,19,316,181)
-    rectangle(outer,page,19,328,368,1,theme.edge_soft,3)
-    refs.basic_drop=button(outer,page,19,346,181,43,tr("DROP","БРОСИТЬ"),function()refs.toggle_drop_menu()end,theme.rail,13)
-    refs.basic_drop_choices=drop_menu_buttons(outer,page,19,179,181)
-    refs.basic_dump,refs.basic_dump_text=button(outer,page,206,346,181,43,tr("TO BODY","В ТЕЛО"),function()
+    end,theme.raised,16)
+    refs.basic_ground_choices=ground_menu_buttons(outer,page,BASIC_PAD,224,236)
+    rectangle(outer,page,BASIC_PAD,429,478,1,theme.edge_soft,3)
+    local drop,_,drop_slot=button(outer,page,BASIC_PAD,449,236,54,tr("DROP","БРОСИТЬ"),function()refs.toggle_drop_menu()end,theme.rail,16)
+    refs.layout_drop=function(with_body)
+        local width=with_body and 236 or 478
+        drop_slot:SetSize({X=width,Y=54})
+        local trim=refs.trims[drop]
+        if valid(trim) and valid(trim.Slot) then trim.Slot:SetSize({X=width-4,Y=2}) end
+    end
+    refs.basic_drop_choices=drop_menu_buttons(outer,page,BASIC_PAD,218,236)
+    refs.basic_dump,refs.basic_dump_text=button(outer,page,BASIC_PAD+242,449,236,54,tr("TO BODY","В ТЕЛО"),function()
         refs.toggle_drop_menu("body")
-    end,theme.dump,13)
-    local note=label(outer,page,19,394,368,22,"",11,theme.dim)
+    end,theme.dump,16)
+    local note=label(outer,page,BASIC_PAD,511,478,32,"",13,theme.dim)
     refs.dump_note=note
     pcall(function() detail:SetJustification(1); note:SetJustification(1) end)
     refs.basic_result=function(text)
@@ -1028,7 +1109,7 @@ local function build_basic(outer,host)
         weight:SetText(FText(w and kg_text(w.kg).." / "..kg_text(w.limit)..tr(" kg"," кг") or "—"))
         local ratio=w and w.kg/w.limit or 0
         for i,slot in ipairs(bars) do
-            slot:SetSize({X=math.floor(72*math.max(0,math.min(1,ratio*5-i+1))+.5),Y=5})
+            slot:SetSize({X=math.floor(94*math.max(0,math.min(1,ratio*5-i+1))+.5),Y=7})
         end
         last=w and kg_text(rules.limit(w)) or ""
         input:SetText(FText(last))
@@ -1045,12 +1126,6 @@ local function build_basic(outer,host)
         if refs.nearby then
             title=tr("TAKE BEST FROM BODY","ВЗЯТЬ ЛУЧШЕЕ ИЗ ТЕЛА")
             summary=tr("Distance  ","Расстояние  ")..kg_text(refs.nearby.distance)..tr(" m"," м")
-        elseif not refs.source and refs.blocked and refs.blocked.distance<=loot_radius then
-            if refs.blocked.reason=="height" then
-                summary=tr("Move to the same floor","Тело на другой высоте")
-            elseif refs.blocked.reason=="sight" then
-                summary=tr("Move into view of the body","Тело вне прямой видимости")
-            else summary=tr("Open a body in the game","Откройте тело вручную") end
         end
         refs.basic_best_text:SetText(FText(title))
         enable(refs.basic_best,refs.basic_best_text,refs.nearby or best.count>0,theme.take_hi)
@@ -1156,11 +1231,13 @@ local function build_options(outer,is_current)
             M.result(tr("SETTINGS","НАСТРОЙКИ"),tr("Session only. Cannot save preferences.","Не удалось записать настройки. Изменения до перезапуска."))
         end
     end
-    option(14,747,159,tr("Language  EN","Язык  RU"),function()
+    local language_caption={ru="Язык  RU",en="Language  EN",zh="语言  中文"}
+    option(14,747,159,language_caption[config.language] or language_caption.en,function()
         local inv,ctrl,pawn,old=inventory,current_controller,current_pawn,refs
         local selected,page=chosen_slots,cursor
-        ru=not ru
-        config.language=ru and "ru" or "en"
+        local next_language={ru="en",en="zh",zh="ru"}
+        config.language=next_language[config.language] or "en"
+        ru=config.language=="ru"
         -- Recreate captions on the same live inventory. Keep the source
         -- binding and selection, without opening another loot menu.
         close(false,true)
@@ -1188,7 +1265,7 @@ local function build_options(outer,is_current)
             save()
         end) then
             key_label:SetText(FText(tr("Press a key…","Нажми клавишу…")))
-            pcall(function() key_button:SetToolTipText(FText("F3 / F5 / F8 / F9 / F12 / Insert / Home / End / PgUp / PgDn / Num")) end)
+            pcall(function() key_button:SetToolTipText(FText("F3 / F5 / F8 / F9 / F12 / V / B / H / J / K / M / N / O / P / U / Y / Insert / Home / End / PgUp / PgDn / Num")) end)
         else key_label:SetText(FText(caption())) end
     end)
     refs.cancel_hotkey=function()
@@ -1486,7 +1563,7 @@ local function build_drop_actions(outer,is_current)
             if not is_current() then return false end
             if not transfer then return true end
             local body=autoloot.current_body(current_pawn,inventory)
-            return source and body and source.id==body.id and autoloot.reachable(current_pawn,body.actor,loot_radius,current_controller)
+            return source and body and source.id==body.id and autoloot.reachable(current_pawn,body.actor,loot_radius)
         end
         if not current() then refs.set_drop_menu(false);M.result(tr("MOVE","ПЕРЕНОС"),tr("Source changed","Источник изменился"));return end
         if mode=="body_all" then
@@ -1561,13 +1638,16 @@ create_panel = function(inv,controller,pawn,source,previous)
     local _,left=rectangle(outer,layer,2,2,350,H-4,theme.bg,2)
     local _,divider=rectangle(outer,layer,352,2,2,H-4,theme.edge,3)
     local _,right=rectangle(outer,layer,354,2,W-356,H-4,theme.bg,2)
+    rectangle(outer,layer,2,2,W-4,43,theme.cap,3)
+    local resize_left=M.skin_frame(outer,layer,2,2,350,H-4,43)
+    local resize_right=M.skin_frame(outer,layer,354,2,W-356,H-4,43)
     refs.resize_backdrop=function(height)
         frame:SetSize({X=W,Y=height}); left:SetSize({X=350,Y=height-4})
         divider:SetSize({X=2,Y=height-4}); right:SetSize({X=W-356,Y=height-4})
+        resize_left(height-4); resize_right(height-4)
     end
-    rectangle(outer,layer,2,2,W-4,43,theme.cap,3)
     rectangle(outer,layer,14,46,326,1,theme.edge_soft,3)
-    rectangle(outer,layer,14,45,94,3,theme.gauge,4)
+    rectangle(outer,layer,14,45,94,2,theme.amber,4)
     rectangle(outer,layer,368,46,244,1,theme.edge_soft,3)
     button(outer,layer,14,7,157,34,tr("< Basic","< Основное"),function() refs.view(false) end,theme.rail,13)
     label(outer,layer,368,13,87,26,tr("RADAR","РАДАР"),15,theme.text)
@@ -1577,7 +1657,7 @@ create_panel = function(inv,controller,pawn,source,previous)
     refs.hide=button(outer,layer,573,5,42,38,"×",function() close(true) end,theme.rail,22)
     pcall(function() refs.hide:SetToolTipText(FText(tr("Show regular loot","Вернуться к обычной добыче"))) end)
     refs.pick_body=function(body,take_best)
-        if busy or not body or autoloot.stash(pawn) or not autoloot.reachable(pawn,body.actor,loot_radius,controller) then return end
+        if busy or not body or autoloot.stash(pawn) or not autoloot.reachable(pawn,body.actor,loot_radius) then return end
         busy=true
         autoloot.select_body(controller,pawn,body,is_current,function(live)
             if not is_current() then return end
@@ -1599,7 +1679,7 @@ create_panel = function(inv,controller,pawn,source,previous)
     refs.dump=function()
         if busy then return end
         local body=autoloot.current_body(pawn,inventory)
-        if autoloot.stash(pawn) or not body or not refs.source or refs.source.id~=body.id or not autoloot.reachable(pawn,body.actor,loot_radius,controller) then
+        if autoloot.stash(pawn) or not body or not refs.source or refs.source.id~=body.id or not autoloot.reachable(pawn,body.actor,loot_radius) then
             print(string.format("[LutMasterDump] blocked source=%s active=%s matches=%s stash=%s\n",
                 tostring(refs.source~=nil),tostring(body~=nil),tostring(body and refs.source and refs.source.id==body.id),tostring(autoloot.stash(pawn)~=nil)))
             M.result(tr("MOVE","ПЕРЕНОС"),tr("Open a nearby body.","Откройте тело рядом.")); return
@@ -1625,7 +1705,7 @@ create_panel = function(inv,controller,pawn,source,previous)
         end,function()
             if not is_current() then return false end
             local current=autoloot.current_body(pawn,inventory)
-            if current and current.id==body.id and autoloot.reachable(pawn,current.actor,loot_radius,controller) then return true end
+            if current and current.id==body.id and autoloot.reachable(pawn,current.actor,loot_radius) then return true end
             busy=false; keep_panel_open(tr("MOVE","ПЕРЕНОС"),tr("Source changed.","Источник изменился."))
             return false
         end)
@@ -1780,14 +1860,21 @@ create_panel = function(inv,controller,pawn,source,previous)
     build_drop_actions(outer,is_current)
     refs.set_ground_menu=function(show)
         refs.ground_menu=show
-        for _,group in ipairs({refs.advanced_ground_choices,refs.basic_ground_choices}) do
-            for _,c in ipairs(group) do set_button_visible(c.b,show) end
+        for _,c in ipairs(refs.advanced and refs.advanced_ground_choices or refs.basic_ground_choices) do
+            set_button_visible(c.b,show)
         end
-        for _,widget in ipairs(refs.weight_widgets) do widget:SetVisibility((show or refs.drop_menu) and 1 or 3) end
-        status_panel:SetVisibility((show or refs.drop_menu) and 1 or 3); status_label:SetVisibility((show or refs.drop_menu) and 1 or 3)
-        set_button_visible(refs.dump_btn,refs.dump_available and not refs.editing and not show)
-        set_button_visible(refs.basic_dump,refs.dump_available and not show)
-        refs.dump_note:SetVisibility(refs.dump_available and not show and 3 or 1)
+        if refs.advanced then
+            local visibility=(show or refs.drop_menu) and 1 or 3
+            for _,widget in ipairs(refs.weight_widgets) do widget:SetVisibility(visibility) end
+            status_panel:SetVisibility(visibility);status_label:SetVisibility(visibility)
+            set_button_visible(refs.dump_btn,refs.dump_available and not refs.editing and not show)
+        else
+            set_button_visible(refs.basic_best,not show and not refs.drop_menu)
+            refs.basic_detail:SetVisibility((show or refs.drop_menu) and 1 or 3)
+            refs.layout_drop(refs.dump_available and not show)
+            set_button_visible(refs.basic_dump,refs.dump_available and not show)
+            refs.dump_note:SetVisibility(refs.dump_available and not show and not refs.drop_menu and 3 or 1)
+        end
     end
     refs.toggle_ground_menu=function()
         if busy then return end
@@ -1800,6 +1887,15 @@ create_panel = function(inv,controller,pawn,source,previous)
     refs.take_ground=function(mode)
         if busy then return end
         refs.set_ground_menu(false)
+        if mode=="all" then
+            local count=0
+            for _,item in ipairs(refs.ground_items or {}) do
+                if item.category=="artifact" then count=count+1 end
+            end
+            -- Allow up to 5.5 seconds per artifact animation if the game
+            -- hides the backpack. Explicit close keys still cancel immediately.
+            if count>0 then refs.ground_grace=10+46*count end
+        end
         busy=true
         ground_label:SetText(FText(tr("PICKING UP…","СБОР…")))
         refs.basic_ground_text:SetText(FText(tr("PICKING UP…","СБОР…")))
@@ -1807,7 +1903,9 @@ create_panel = function(inv,controller,pawn,source,previous)
         M.result(tr("FROM GROUND","С ЗЕМЛИ"),tr("Updating backpack…","Обновление рюкзака…"))
         autoloot.collect_ground_weapons(current_controller,current_pawn,loot_radius,mode,function(_,sent,delta,state)
             if not is_current() then return end
+            refs.ground_grace=nil
             busy=false
+            if state=="closed" then close();return end
             ground_label:SetText(FText(take_text()))
             tone(ground_btn,theme.take_hi)
             local msg
@@ -1855,7 +1953,7 @@ create_panel = function(inv,controller,pawn,source,previous)
             collect("raid",tr("RAID","РЕЙД"),nil,is_current); return
         end
         local body=autoloot.stash(pawn) or autoloot.current_body(pawn,inventory)
-        if not body or not original or original.id~=body.id or not autoloot.reachable(pawn,body.actor,loot_radius,controller) then
+        if not body or not original or original.id~=body.id or not autoloot.reachable(pawn,body.actor,loot_radius) then
             M.result(tr("TAKE","ВЗЯТЬ"),tr("Source unavailable.","Источник недоступен.")); return
         end
         if rules.query~="" and not next(chosen_slots) then
@@ -1870,7 +1968,7 @@ create_panel = function(inv,controller,pawn,source,previous)
             and autoloot.swap_selected(inventory,physical[1],function()
                 if not is_current() then return false end
                 local now=autoloot.current_body(pawn,inventory)
-                return now and now.id==original.id and autoloot.reachable(pawn,now.actor,loot_radius,controller)
+                return now and now.id==original.id and autoloot.reachable(pawn,now.actor,loot_radius)
             end,function(status)
                 if not is_current() then return end
                 busy=false
@@ -2488,6 +2586,7 @@ function M.start()
     end
     if Key.ESCAPE then pcall(RegisterKeyBind,Key.ESCAPE,cancel_collection) end
     if Key.I then pcall(RegisterKeyBind,Key.I,cancel_collection) end
+    if Key.TAB then pcall(RegisterKeyBind,Key.TAB,cancel_collection) end
     if companion_enabled and Key.RIGHT_MOUSE_BUTTON and type(RegisterHook)=="function" then
         pcall(RegisterKeyBind,Key.RIGHT_MOUSE_BUTTON,function()
             ExecuteWithDelay(100,function() ExecuteInGameThread(function()
@@ -2517,7 +2616,7 @@ function M.start()
                         if not refs.disabled[item.button] and (not busy or closing) then
                             if refs.advanced and not busy and refs.read_query then refs.read_query() end
                             if not busy and refs.read_amount and (item.button==refs.take_btn or item.button==refs.less or item.button==refs.more) and not refs.read_amount() then return end
-                            item.go()
+                            bug.wrap("inventory-button",item.go)
                         end
                         return
                     end

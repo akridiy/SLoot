@@ -1,0 +1,18 @@
+SLoot 0.3.3-alpha
+RU
+1. Закройте игру. Установите совместимый UE4SS отдельно, если его ещё нет.
+2. Сделайте резервную копию сохранений и папки LutMaster.
+3. Распакуйте ZIP в корневую папку игры рядом с Stalker2.exe.
+4. Запустите игру, откройте рюкзак и нажмите F8 или ранее выбранную клавишу.
+5. Дополнительно → Настройки: язык и клавиша.
+Удаление: закройте игру и переместите только LutMaster из ue4ss/Mods.
+
+EN
+1. Close the game. Install compatible UE4SS separately if needed.
+2. Back up your saves and the existing LutMaster folder.
+3. Extract the ZIP into the game root beside Stalker2.exe.
+4. Launch the game, open inventory and press F8 or your saved hotkey.
+5. Advanced → Settings: language and hotkey.
+Uninstall: close the game and move only LutMaster out of ue4ss/Mods.
+
+UE4SS: https://github.com/UE4SS-RE/RE-UE4SS/releases

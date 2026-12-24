@@ -1,0 +1,51 @@
+name: Build SLoot installer (unsigned review)
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      # v7.0.1, official verified commit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Build from committed source and run disposable fixture tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python --version
+          python tools/installer/build.py --test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the exact unsigned installer and record build provenance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = 'tools/installer/build/SLoot-Setup-0.3.3-alpha-UNSIGNED.exe'
+          if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw 'Expected installer missing' }
+          $info = (Get-Item -LiteralPath $file).VersionInfo
+          if ($info.ProductName -ne 'SLoot' -or $info.FileVersion -ne '0.3.3.0') { throw 'Unexpected installer metadata' }
+          if ((Get-AuthenticodeSignature -LiteralPath $file).Status -ne 'NotSigned') { throw 'Expected an unsigned artifact' }
+          $commit = (git rev-parse HEAD).Trim()
+          if ($commit -ne $env:GITHUB_SHA) { throw 'Commit mismatch' }
+          $sha = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          @("source_commit=$commit", "installer_sha256=$sha", "signature=unsigned", "fixture_tests=passed") |
+            Set-Content -LiteralPath 'tools/installer/build/build-info.txt' -Encoding utf8
+      # v7.0.2, official verified commit; PR builds test only.
+      - name: Upload unsigned review artifact
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sloot-installer-unsigned-${{ github.sha }}
+          path: |
+            tools/installer/build/SLoot-Setup-0.3.3-alpha-UNSIGNED.exe
+            tools/installer/build/build-info.txt
+          if-no-files-found: error
+          retention-days: 7
