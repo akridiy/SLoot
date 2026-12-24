@@ -1,5 +1,6 @@
 -- Pure rules shared by the F8 gallery, radar and transfer paths.
 local opt = require("config").loot_options
+local core=require("loot_core")
 local picker = require("autoloot_picker")
 local M = {locked={}, excluded={}, profile="raid", query="", strip=false}
 
@@ -97,16 +98,42 @@ function M.limit(weight)
     return math.max(0,weight.limit-opt.reserve_kg)
 end
 function M.budget(weight,force_limit)
+    if opt.smart_weight and weight and weight.limit>0 then
+        local p=opt.weight_policy
+        local cap=core.capacity(weight.limit,p)+(p.extra_overweight_kg or 0)
+        if opt.limit_weight then cap=math.min(cap,M.limit(weight)) end
+        return {free=math.max(0,math.floor((cap-weight.kg)*1000+0.00001)),
+            current=weight.kg,limit=weight.limit,policy=p}
+    end
+    if opt.smart_weight then return {free=0,reason="unknown"} end
     if not opt.limit_weight and not force_limit then return {} end
     local free=weight and M.limit(weight)-weight.kg or 0
     return {free=math.max(0,math.floor(free*1000+0.00001)), reason=not weight and "unknown"}
 end
 local function grams(kg) return math.ceil(kg*1000-0.00001) end
-function M.reserve(b,kg)
+function M.quest_priority(row) return row and (row.quest==true or row.category=="pda") end
+-- A quest item can be weightless or lack a shop value. The game decides if it can be taken.
+function M.reserve_quest(b,kg)
+    if b.free and type(kg)=="number" and kg>0 then
+        local mass=grams(kg); b.free=math.max(0,b.free-mass)
+        if b.current then b.current=b.current+mass/1000 end
+    end
+    return true
+end
+function M.reserve(b,kg,row)
     if not b.free then return true end
     if not kg or not (kg>0) then b.reason="unknown"; return false end
     local mass=grams(kg)
     if mass>b.free then b.reason=b.reason or "limit"; return false end
+    if b.policy then
+        local rate=row and row.price and row.kg and row.kg>0 and row.price/row.kg
+        local priority=row and (row.priority or b.policy.priority[row.category])
+        if not core.accept(b.current,b.limit,mass/1000,rate,priority,b.policy) then
+            b.reason=b.reason or "limit"
+            return false
+        end
+        b.current=b.current+mass/1000
+    end
     b.free=b.free-mass
     return true
 end
@@ -116,18 +143,20 @@ end
 function M.best(rows,source,weight,include_broken)
     local budget=M.budget(weight,true)
     local result={plan={},count=0,grams=0,price=0}
-    if budget.free<=0 then result.reason=budget.reason or "limit"; return result end
-    local candidates,seen={},{}
+    local candidates,seen,quests={},{},{}
+    if budget.free<=0 then result.reason=budget.reason or "limit" end
     local total=0
     for _,row in ipairs(rows) do
         for _,part in ipairs(row.parts or {row}) do
             local id=part.source or source
             local broken=part.condition_kind=="broken" or (part.durability and part.durability<40)
             local allowed=not broken or (part.category=="weapon" and include_broken)
-            if id and part.uid and not seen[part.uid] and allowed and not part.quest
+            local quest=M.quest_priority(part)
+            if id and part.uid and not seen[part.uid] and (allowed or quest)
                 and not M.locked[part.uid] and not M.excludes(part) then
                 seen[part.uid]=true
-                if not part.price or not part.kg or part.kg<=0 then result.reason=result.reason or "unknown"
+                if quest then quests[#quests+1]={item=part,source=id,grams=type(part.kg)=="number" and part.kg>0 and grams(part.kg) or 0,price=part.price or 0,quest=true}
+                elseif not part.price or not part.kg or part.kg<=0 then result.reason=result.reason or "unknown"
                 elseif grams(part.kg)>budget.free then result.reason="limit"
                 else
                     local mass=grams(part.kg)
@@ -138,6 +167,11 @@ function M.best(rows,source,weight,include_broken)
         end
     end
     local function add(c)
+        if c.quest then M.reserve_quest(budget,c.item.kg)
+        elseif budget.policy and not M.reserve(budget,c.item.kg,c.item) then
+            result.reason=budget.reason
+            return
+        end
         local list=result.plan[c.source] or {}
         local n=tonumber(c.item.count) or 1
         list[#list+1]={item=c.item,amount=n}
@@ -146,6 +180,7 @@ function M.best(rows,source,weight,include_broken)
         result.grams=result.grams+c.grams
         result.price=result.price+c.price
     end
+    for _,c in ipairs(quests) do add(c) end
     if total<=budget.free then
         for _,c in ipairs(candidates) do add(c) end
     else
@@ -169,25 +204,65 @@ function M.record(cards,body,index)
     return copy
 end
 
-function M.gallery(bodies,records,query)
+-- One display row per actual type. Preserve the physical stacks for all actions.
+-- Tooltip price and mass describe each entire stack, so sum (never multiply).
+function M.group(items,query)
     local groups,out={},{}
+    for _,item in ipairs(items or {}) do
+        if query=="" or M.matches(item,query) then
+            local type_key=M.key(item)
+            local key=type_key and table.concat({item.category or "",type_key,item.title or "",tostring(not not item.quest)},"\31")
+            local row=key and groups[key]
+            if not row then
+                row={parts={}}
+                for k,v in pairs(item) do row[k]=v end
+                row.count="0"; row.price=0; row.kg=0; row._order=#out+1
+                out[#out+1]=row
+                if key then groups[key]=row end
+            end
+            row.count=tostring((tonumber(row.count) or 0)+(tonumber(item.count) or 1))
+            row.price=row.price and item.price and row.price+item.price or nil
+            row.kg=row.kg and item.kg and row.kg+item.kg or nil
+            row.parts[#row.parts+1]=item
+        end
+    end
+    table.sort(out,function(a,b)
+        if a.price~=b.price then
+            if a.price==nil then return false end
+            if b.price==nil then return true end
+            return a.price>b.price
+        end
+        return a._order<b._order
+    end)
+    return out
+end
+
+function M.gallery(bodies,records,query)
+    local items={}
     for _,body in ipairs(bodies) do
-        for _,item in ipairs(records[body.id] or {}) do
-            if query=="" or M.matches(item,query) then
-                local key=item.category=="ammo" and M.key(item)
-                local row=groups[key]
-                if not row then
-                    row={parts={}}
-                    for k,v in pairs(item) do row[k]=v end
-                    out[#out+1]=row
-                    if key then groups[key]=row; row.count="0" end
-                end
-                if key then row.count=tostring(tonumber(row.count)+(tonumber(item.count) or 1)) end
-                row.parts[#row.parts+1]=item
+        for _,item in ipairs(records[body.id] or {}) do items[#items+1]=item end
+    end
+    return M.group(items,query)
+end
+
+-- Map aggregate selections back to live, unmodified native stacks. Quantities
+-- are consumed across parts, in source order. No aggregate row reaches take().
+function M.expand_local(rows,chosen)
+    local items,selection={},{}
+    local all=not next(chosen)
+    for i,row in ipairs(rows) do
+        if all or chosen[i] then
+            local left=tonumber(chosen[i]) or tonumber(row.count) or 1
+            for _,part in ipairs(row.parts or {row}) do
+                if left<=0 then break end
+                local n=math.min(left,tonumber(part.count) or 1)
+                items[#items+1]=part
+                if not all then selection[#items]=n end
+                left=left-n
             end
         end
     end
-    return out
+    return items,selection
 end
 
 function M.plan(rows,chosen)

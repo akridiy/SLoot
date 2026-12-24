@@ -13,10 +13,15 @@ end
 -- The native AObj exposes IsAlive. Some blueprints also expose IsDead.
 -- nil means neither method confirmed a state and must never authorize a transfer.
 function M.is_dead(actor)
-    local a=get(function() return actor:IsDead() end)
-    if type(a)=="boolean" then return a end
-    local b=get(function() return actor:IsAlive() end)
-    if type(b)=="boolean" then return not b end
+    if not get(function() return actor:IsValid() end) then return nil end
+    local alive=get(function() return actor:IsAlive() end)
+    if type(alive)=="boolean" then return not alive end
+    -- Missing UE methods may resolve to non-callable TrivialObject wrappers.
+    local dead=get(function() return actor.IsDead end)
+    if type(dead)=="function" then
+        local state=get(function() return dead(actor) end)
+        if type(state)=="boolean" then return state end
+    end
     return nil
 end
 function M.inspect(pawn,meters)

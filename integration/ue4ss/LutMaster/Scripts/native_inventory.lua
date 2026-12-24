@@ -134,7 +134,7 @@ local function price(field)
     local n=tonumber((digits:gsub("%D","")))
     if n and n>0 and n<=1000000000 then return n end
 end
-local function kg(field)
+local function read_kg(field)
     if not valid(field) then return nil end
     local s=caption(field)
     if not s then return nil end
@@ -144,6 +144,7 @@ local function kg(field)
     local k=tonumber((n:gsub(",",".")))
     return k and k <= 1000000 and k or nil
 end
+local function kg(field) return value(function() return read_kg(field) end) end
 function M.weight(inv)
     if not visible(inv) then return nil end
     local grid=value(function() return inv.InventoryWidget end)
@@ -210,12 +211,20 @@ local function with_slot(inv,slot,fields,fn)
     return result
 end
 
-function M.describe(inv,row)
+function M.describe(inv,row,selected)
     row.kg,row.price=nil,nil
     local slot=row.widget
     local tip=value(function() return inv.ItemTooltip end)
     local vis=value(function() return tip:GetVisibility() end)
-    if not visible(slot) or (vis~=1 and vis~=2) then return end
+    if not visible(slot) then return end
+    if vis~=1 and vis~=2 then
+        if visible(tip) and same(inv.HoveredItem,slot) and (value(function() return slot:IsHovered() end)==true or selected and same(inv.CurrClickedItem,slot))
+            and row.uid==M.uid(slot) then
+            row.title,row.kg,row.price=caption(tip.HeaderText),kg(tip.Weight),price(value(function()return tip.Price end))
+            row.caliber=rules.caliber(caption(tip.CaliberText)) or rules.caliber(caption(tip.AmmoName))
+        end
+        return
+    end
     local cmp=value(function() return inv.ItemCompareWidget end)
     local cv=value(function() return cmp:GetVisibility() end)
     local info=with_slot(inv,slot,{"HoveredItem","EquipmentSlotToCompare","CurrentCompareSlot","CurrentCompareItemSlotType"},function()
@@ -358,6 +367,89 @@ local function grid_snapshot(grid)
     return {shown=shown,truncated=truncated,cards=cards}
 end
 
+-- Only the engine may settle a sale. No ModifyMoney fallback or retry.
+local function cart(grid,allow_sale)
+    if not visible(grid) then return end
+    local widgets=grid.Widgets or grid.GridWidget.Widgets
+    local ids,seen={},{}
+    local blocked=false
+    widgets:ForEach(function(_,entry)
+        local slot=unwrap(entry)
+        if not slot then blocked=true; return end
+        local state=slot:IsVisible()
+        if state==false then return end
+        if state~=true or not allow_sale then blocked=true; return end
+        local uid=M.uid(slot)
+        local quest=slot.SlotState.Quest
+        if not uid or seen[uid] or rules.locked[uid] or not valid(quest)
+            or quest:IsVisible()~=false then blocked=true; return end
+        seen[uid]=true
+        local count=visible(slot.StackAmount) and text(slot.StackAmount) or ""
+        ids[#ids+1]=tostring(uid).."="..count
+    end)
+    if blocked then return end
+    table.sort(ids)
+    return table.concat(ids,",")
+end
+
+function M.trade_snapshot(view,controller)
+    return value(function()
+        if not visible(view) or not same(view:GetOwningPlayer(),controller)
+            or cart(view.BuyGridWidget,false)~="" then return end
+        local ids=cart(view.SellGridWidget,true)
+        local money=controller.Pawn:GetMoney()
+        if not ids or type(money)~="number" or money<0 then return end
+        if ids=="" then return {ids=ids,money=money} end
+        local label=caption(view.TradeResultMoney)
+        if not label or label:find("−",1,true) or label:find("-",1,true) then return end
+        local amount=label:gsub(string.char(194,160),""):gsub(string.char(226,128,175),""):gsub("%s",""):match("^%+?(%d+)$")
+        amount=tonumber(amount)
+        if not amount or amount<=0 or amount+money>2147483647 then return end
+        return {ids=ids,money=money,amount=amount}
+    end)
+end
+
+function M.hold_trade(controller,view,elapsed,threshold,finish)
+    local before=M.trade_snapshot(view,controller)
+    local last=elapsed()
+    if not before or not before.amount or not last or last<0 or last>=threshold then finish("cancel"); return end
+    local function later(fn,ms)
+        ExecuteWithDelay(ms or 60,function() ExecuteInGameThread(fn) end)
+    end
+    local function verify(n)
+        local after=M.trade_snapshot(view,controller)
+        if after and after.ids=="" and after.money==before.money+before.amount then
+            finish("paid",before.amount)
+        elseif n<15 then later(function() verify(n+1) end)
+        else finish("unconfirmed") end
+    end
+    local ticks=0
+    local function poll()
+        ticks=ticks+1
+        local ms=elapsed()
+        if not ms or ms<=0 or ms<last or ticks>math.ceil(threshold/60)+20 then finish("cancel"); return end
+        last=ms
+        local now=M.trade_snapshot(view,controller)
+        if not now or now.ids~=before.ids or now.amount~=before.amount or now.money~=before.money then
+            finish("cancel"); return
+        end
+        if ms<threshold then later(poll,math.min(60,math.ceil(threshold-ms))); return end
+        if not pcall(function() view:OnConfirmTrade() end) then finish("unconfirmed"); return end
+        later(function() verify(1) end)
+    end
+    later(poll)
+end
+
+function M.normal_backpack(inv,allow_menu)
+    if not visible(inv) or not visible(value(function() return inv.InventoryWidget end)) then return false end
+    -- The player's inventory is independent from a visible corpse/stash grid.
+    -- Sale snapshots verify both grids, so the selected backpack slot is the
+    -- only item that can change.
+    for _,k in ipairs({"RightClickMenuWidget","StackSplitContextual","StackSplit"}) do
+        if not (allow_menu and k=="RightClickMenuWidget") and visible(value(function()return inv[k] end)) then return false end
+    end
+    return true
+end
 function M.backpack(inv)
     return grid_snapshot(value(function() return inv.InventoryWidget end))
 end

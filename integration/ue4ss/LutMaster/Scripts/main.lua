@@ -39,4 +39,20 @@ if config.modules.loot_scan then
 end
 
 panel.start()
+if Key.R and type(RestartCurrentMod)=="function" then
+    local pending=false
+    RegisterKeyBind(Key.R,{ModifierKey.CONTROL,ModifierKey.SHIFT},function()
+        if pending then return end
+        pending=true
+        -- SCraft also listens to this chord. Avoid restarting on the same tick.
+        ExecuteWithDelay(350,function() ExecuteInGameThread(function()
+            local ok,err=pcall(function()
+                assert(panel.prepare_reload(),"LutMaster busy")
+                print("[LutMaster] Ctrl+Shift+R reload\n")
+                RestartCurrentMod()
+            end)
+            if not ok then pending=false;print("[LutMaster] reload cancelled: "..tostring(err).."\n") end
+        end) end)
+    end)
+end
 utils.feedback("startup", "LutMaster ready: F4 interact | F6 route | F7 target | "..preferences.label().." autoloot | F10 boost | F11 scan")

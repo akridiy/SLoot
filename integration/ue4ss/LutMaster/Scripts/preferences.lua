@@ -1,12 +1,12 @@
 -- Shared with the installer. Read plain data only, never execute a settings file.
 local config=require("config")
 local keys=config.hotkeys
-local M={names={"F8","INS","HOME","END","F3","NUM_ONE","NUM_TWO"}}
+local M={names={"F8","INS","HOME","END","F3","F5","F9","F12","PAGE_UP","PAGE_DOWN","NUM_ZERO","NUM_ONE","NUM_TWO","NUM_THREE","NUM_FOUR","NUM_FIVE","NUM_SIX","NUM_SEVEN","NUM_EIGHT","NUM_NINE"}}
 local labels={INS="Insert",HOME="Home",END="End",NUM_ONE="Num 1",NUM_TWO="Num 2"}
 local ok,source=pcall(function() return debug.getinfo(1,"S").source end)
 local dir=ok and source:gsub("\\","/"):match("^@(.+)/[Ss]cripts/[^/]+$")
 local path=(dir or "ue4ss/Mods/LutMaster").."/preferences.ini"
-local bound,callback={},nil
+local bound,callback,capture={},nil,nil
 
 local function available(name)
     local code=Key[name]
@@ -44,24 +44,41 @@ function M.save()
 end
 function M.label() return labels[M.key] or M.key end
 
-local function activate(name)
+local function bind_key(name)
     if not available(name) then return false end
+    if bound[name] then return true end
     local code=Key[name]
-    if not bound[name] then
-        if type(IsKeyBindRegistered)=="function" then
-            local known,taken=pcall(IsKeyBindRegistered,code,{})
-            if known and taken then return false end
-        end
-        local registered,result=pcall(RegisterKeyBind,code,function()
-            if M.key==name then callback(M.label()) end
-        end)
-        if not registered or result==false then return false end
-        bound[name]=true
+    if type(IsKeyBindRegistered)=="function" then
+        local known,taken=pcall(IsKeyBindRegistered,code,{})
+        if known and taken then return false end
     end
-    M.key=name
-    keys.status=code
+    local registered,result=pcall(RegisterKeyBind,code,function()
+        if capture then
+            local selected=capture
+            capture=nil
+            M.key=name
+            keys.status=code
+            ExecuteInGameThread(function() selected(name) end)
+        elseif M.key==name then callback(M.label()) end
+    end)
+    if not registered or result==false then return false end
+    bound[name]=true
     return true
 end
+local function activate(name)
+    if not bind_key(name) then return false end
+    M.key=name
+    keys.status=Key[name]
+    return true
+end
+function M.capture(fn)
+    if capture then capture=nil; return false end
+    local any=false
+    for _,name in ipairs(M.names) do if bind_key(name) then any=true end end
+    if any then capture=fn end
+    return any
+end
+function M.cancel_capture() capture=nil end
 function M.bind(fn)
     callback=fn
     if activate(M.key) then return end
@@ -73,13 +90,4 @@ function M.bind(fn)
     end
     print("[SLoot] No available hotkey\n")
 end
-function M.next_key()
-    local i=1
-    while M.names[i]~=M.key do i=i+1 end
-    for offset=1,#M.names-1 do
-        if activate(M.names[(i-1+offset)%#M.names+1]) then return true end
-    end
-    return false
-end
-
 return M

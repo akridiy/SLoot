@@ -85,7 +85,17 @@ local function flying(pawn)
         or try(function() return movement:IsFlying() end)==true
 end
 
-local function reachable(pawn,actor,radius,controller)
+-- The origin of a loose pickup may be embedded in the floor or tabletop.
+-- Ignore only the player and pickup. A failed trace never authorizes pickup.
+local function clear_pickup_path(pawn,actor,a,b)
+    local lib=require("UEHelpers").GetKismetSystemLibrary()
+    local color={R=0,G=0,B=0,A=0}
+    local start={X=a.X,Y=a.Y,Z=a.Z+math.min(65,math.max(0,tonumber(pawn.BaseEyeHeight) or 45))}
+    local finish={X=b.X,Y=b.Y,Z=b.Z+10}
+    return lib:LineTraceSingle(pawn,start,finish,0,false,{pawn,actor},0,{},true,color,color,0)==false
+end
+
+local function reachable(pawn,actor,radius,controller,body,manual_pickup)
     if not valid(actor) or not valid(pawn) then return false,"invalid" end
     local within=try(function()
         local a,b=pawn:K2_GetActorLocation(),actor:K2_GetActorLocation()
@@ -99,11 +109,19 @@ local function reachable(pawn,actor,radius,controller)
         local pc=controller or pawn:GetController()
         if not valid(pc) then return "controller" end
         if pc:LineOfSightTo(actor,{X=0,Y=0,Z=0},false)==true then return "ok" end
+        -- A low obstacle can obscure a ragdoll from the camera. Retry from
+        -- the player's capsule centre, never from beyond an intervening wall.
+        if body and math.abs(z)<=opt.max_height_m*100 and x*x+y*y<=1500^2
+            and pc:LineOfSightTo(actor,{X=a.X,Y=a.Y,Z=a.Z},false)==true then return "ok" end
+        if manual_pickup and math.abs(z)<=opt.max_height_m*100 and x*x+y*y<=1500^2
+            and clear_pickup_path(pawn,actor,a,b) then return "pickup_path" end
         return "sight"
     end)
-    return within=="ok",within or "unknown"
+    return within=="ok" or within=="pickup_path",within or "unknown"
 end
-M.reachable=reachable
+function M.reachable(pawn,actor,radius,controller)
+    return reachable(pawn,actor,radius,controller,true)
+end
 
 local own_drops={}
 local function own(pawn,actor,id)
@@ -179,7 +197,7 @@ local function bind(pawn,inv,body)
 end
 
 local function open_body_menu(controller, pawn, body)
-    if not reachable(pawn,body.actor,100,controller) then return false end
+    if not reachable(pawn,body.actor,100,controller,true) then return false end
     local ic = get_container_interaction(body)
     if not valid(ic) then
         print("[LutMasterAutoLoot] missing ItemContainerInteractionComponent on " .. tostring(body.id) .. "\n")
@@ -229,7 +247,7 @@ function M.find_nearby_bodies(pawn, radius_m, controller)
     if not res then return {}, 0, 0 end
     local list,blocked={}
     for _,body in ipairs(res.bodies or {}) do
-        local ok,reason=reachable(pawn,body.actor,r,controller)
+        local ok,reason=reachable(pawn,body.actor,r,controller,true)
         if ok then list[#list+1]=body
         elseif not blocked then blocked={reason=reason,distance=body.distance,dz=body.dz} end
     end
@@ -262,21 +280,30 @@ function M.open_nearby_loot(controller, pawn, radius_m, on_ready, on_empty)
             break
         end
     end
-    if not with_body then
+    local function failed()
+        if on_empty then on_empty("timeout") end
+    end
+    local function backpack()
+        if not valid(pawn) or not valid(controller) then failed();return false end
+        M.clear_source()
         local ok, result = pcall(function() return pawn:StartUseBackpack() end)
         if not ok or result == false then
             if on_empty then on_empty("unavailable") end
             return false
         end
+        poll_for_inventory(controller,40,function(inv)
+            print("[LutMasterAutoLoot] inventory ready via backpack\n")
+            on_ready(inv,{})
+        end,failed)
+        return true
     end
-    -- The regular backpack animation can take longer than opening a loot grid.
-    poll_for_inventory(controller, with_body and 12 or 40, function(inv)
-        print("[LutMasterAutoLoot] inventory ready via "..(with_body and "loot" or "backpack").."\n")
-        if with_body then bind(pawn,inv,bodies[1]) end
-        on_ready(inv, with_body and bodies or {})
-    end, function()
-        if on_empty then on_empty("timeout") end
-    end)
+    if not with_body then return backpack() end
+    -- OpenLootMenu can accept a target without actually presenting a window.
+    poll_for_inventory(controller, 12, function(inv)
+        print("[LutMasterAutoLoot] inventory ready via loot\n")
+        bind(pawn,inv,bodies[1])
+        on_ready(inv,bodies)
+    end,backpack)
     return true
 end
 
@@ -307,7 +334,7 @@ function M.ground_mass(it)
 end
 
 local function guarded()
-    return opt.limit_weight or next(opt.excluded) or next(rules.excluded)
+    return opt.smart_weight or opt.limit_weight or next(opt.excluded) or next(rules.excluded)
 end
 
 local function take(inv,row,amount,budget)
@@ -318,9 +345,11 @@ local function take(inv,row,amount,budget)
     if amount<1 or amount>total then return false end
     if budget.free then
         native_inventory.describe(inv,row)
-        if budget.best and (not row.uid or row.quest or rules.locked[row.uid] or not row.price
-            or row.price~=budget.prices[row.uid]) then return false end
-        if not rules.reserve(budget,row.kg and row.kg*amount/total) then return false end
+        local quest=budget.best and budget.quest_ids and budget.quest_ids[row.uid] and rules.quest_priority(row)
+        if budget.best and (not row.uid or rules.locked[row.uid] or (not quest and (rules.quest_priority(row) or not row.price
+            or row.price~=budget.prices[row.uid]))) then return false end
+        if quest then rules.reserve_quest(budget,row.kg and row.kg*amount/total)
+        elseif not rules.reserve(budget,row.kg and row.kg*amount/total,row) then return false end
     end
     if amount<total then
         if native_inventory.action(inv,row,"take",amount) then return true end
@@ -349,6 +378,71 @@ local function resolve(snap,item)
     end
 end
 
+-- Incoming first. Never send the outgoing command until both grids confirm receipt.
+function M.swap_selected(inv,item,current,done)
+    local policy=opt.weight_policy
+    if not opt.smart_weight or not policy.replace_cheaper or not item or not item.uid
+        or item.parts or (tonumber(item.count) or 1)~=1 or not current() then return false end
+    local function read(grid)
+        if not grid or grid.truncated or grid.shown~=#grid.cards then return end
+        local map={}
+        for _,r in ipairs(grid.cards) do
+            if not r.uid or map[r.uid] then return end
+            map[r.uid]=r
+        end
+        return map
+    end
+    local function safe(r)
+        return r and native_inventory.live(r) and not r.quest and not rules.excludes(r)
+            and try(function() return r.widget.SlotState.Quest:IsVisible() end)==false
+            and not native_inventory.protected(r.widget) and rules.key(r)
+            and (tonumber(r.count) or 1)==1
+    end
+    local function priced(r)
+        if not safe(r) then return false end
+        native_inventory.describe(inv,r)
+        return r.kg and r.kg>0 and r.price and r.price>0
+    end
+    local bag,source=read(native_inventory.backpack(inv)),read(native_inventory.loot(inv))
+    local weight=native_inventory.weight(inv)
+    if not weight or not bag or not source or bag[item.uid] then return false end
+    local incoming=source[item.uid]
+    if not priced(incoming) or not same_item(item,incoming)
+        or incoming.kg*1000<=rules.budget(weight).free+0.001 then return false end
+    local old
+    for uid,r in pairs(bag) do
+        if not source[uid] and not policy.priority[r.category] and priced(r)
+            and r.price<incoming.price and r.price/r.kg<incoming.price/incoming.kg
+            and (not old or r.price<old.price) and weight.kg>=r.kg
+            and rules.reserve(rules.budget({kg=weight.kg-r.kg,limit=weight.limit}),incoming.kg,incoming) then
+            old=r
+        end
+    end
+    if not old or not current() or not safe(incoming) then return false end
+    local function identity(r) return {uid=r.uid,icon_full=r.icon_full,icon_name=r.icon_name,count=r.count,price=r.price,kg=r.kg} end
+    local a,b=identity(incoming),identity(old)
+    local function check(sent,n)
+        if not current() then done("source"); return end
+        local pack,loot=read(native_inventory.backpack(inv)),read(native_inventory.loot(inv))
+        local function matches(r,id) return r and same_item(id,r) end
+        if pack and loot and matches(pack[a.uid],a) and not loot[a.uid] then
+            if sent then
+                if not pack[b.uid] and matches(loot[b.uid],b) then done("ok"); return end
+            elseif matches(pack[b.uid],b) and not loot[b.uid] then
+                local r=pack[b.uid]
+                if not priced(r) or r.price~=b.price or r.kg~=b.kg or not current()
+                    or not take(inv,r,1,{}) then done("partial"); return end
+                sent,n=true,0
+            end
+        end
+        if n>=8 then done(sent and "partial" or "unconfirmed"); return end
+        ExecuteWithDelay(80,function() ExecuteInGameThread(function() check(sent,n+1) end) end)
+    end
+    if not take(inv,incoming,1,{}) then return false end
+    ExecuteWithDelay(80,function() ExecuteInGameThread(function() check(false,1) end) end)
+    return true
+end
+
 function M.take_selected(inv,gallery,chosen_slots,budget)
     if not valid(inv) then return 0,"no_inv" end
     budget=budget or rules.budget(native_inventory.weight(inv))
@@ -357,7 +451,10 @@ function M.take_selected(inv,gallery,chosen_slots,budget)
     local before=native_inventory.loot(inv)
     if not before or before.shown==0 then return 0,"empty" end
     local sent=0
-    for i,item in ipairs(gallery) do
+    local order={}
+    if budget.best then for i,item in ipairs(gallery) do if rules.quest_priority(item) then order[#order+1]=i end end end
+    for i,item in ipairs(gallery) do if not budget.best or not rules.quest_priority(item) then order[#order+1]=i end end
+    for _,i in ipairs(order) do local item=gallery[i]
         if all or chosen_slots[i] then
             local row=resolve(before,item)
             if sent>0 and (not row or not native_inventory.live(row)) then row=resolve(native_inventory.loot(inv),item) end
@@ -428,7 +525,18 @@ local function switch_body(controller, pawn, body, current, ready)
             ready(inv)
             return
         end
-        if n == 4 then
+        -- A successful OpenLootMenu can leave the backpack visible without opening
+        -- the requested body's loot. Try the native interact event once, then
+        -- still require the same owner/grid confirmation before exposing items.
+        if n == 4 and reachable(pawn,body.actor,100,controller,true)
+            and corpses.is_dead(body.actor)==true then
+            local ic=get_container_interaction(body)
+            if valid(ic) then
+                local ok,result=trigger_interact(controller,body.actor,ic)
+                print(string.format("[LutMasterAutoLoot] switch fallback interact=%s\n",tostring(ok and result~=false)))
+            end
+        end
+        if n >= 14 then
             print(string.format("[LutMasterAutoLoot] switch timeout visible=%s owner=%s\n",
                 tostring(inv~=nil),tostring(id==body.id)))
             ready(nil)
@@ -484,7 +592,7 @@ end
 
 function M.prepare(inv,mode,pawn)
     local batch=rules.budget(native_inventory.weight(inv),mode=="best")
-    if mode=="best" then batch.best=true; batch.prices={} end
+    if mode=="best" then batch.best=true; batch.prices={}; batch.quest_ids={} end
     batch.rad=tonumber(try(function() return pawn:GetRadiation() end)) or 0
     if mode=="raid" then
         batch.left=rules.deficits(native_inventory.backpack(inv),native_inventory.calibers(inv))
@@ -512,7 +620,10 @@ local function process(inv,body,mode,batch)
             for _,p in ipairs(batch.plan[body.id] or {}) do
                 if same_item(p.item,row) then
                     chosen[i]=p.amount
-                    if batch.best and row.uid then batch.prices[row.uid]=p.item.price end
+                    if batch.best and row.uid then
+                        batch.prices[row.uid]=p.item.price
+                        if rules.quest_priority(p.item) then batch.quest_ids[row.uid]=true end
+                    end
                     break
                 end
             end
@@ -594,7 +705,7 @@ function M.collect_bodies(controller, pawn, radius_m, mode, original, current, d
         local body=bodies[i]
         local function collect(inv)
             if not current() then return end
-            if not inv or not reachable(pawn,body.actor,radius_m,controller) then
+            if not inv or not reachable(pawn,body.actor,radius_m,controller,true) then
                 -- Skip a rejected body without running a transfer against the previous grid.
                 if i<#bodies and active_inv(controller) then
                     ExecuteWithDelay(40,function() ExecuteInGameThread(function() step(i+1) end) end)
@@ -774,7 +885,47 @@ local function has_any_word(low, list)
     return false
 end
 
-function M.find_ground_weapons(pawn, radius_m, ammo_only, controller)
+local function ground_asset(actor)
+    local paths,seen={},{}
+    local function add(component)
+        if not valid(component) then return end
+        for _,field in ipairs({"StaticMesh","SkeletalMesh"}) do
+            local asset=try(function()return component[field] end)
+            local path=valid(asset) and try(function()return asset:GetFullName()end)
+            if path and not seen[path] then paths[#paths+1]=path;seen[path]=true end
+        end
+    end
+    for _,class in ipairs({"StaticMeshComponent","SkeletalMeshComponent"}) do
+        local c=try(function()return StaticFindObject("/Script/Engine."..class)end)
+        if valid(c) then
+            add(try(function()return actor:GetComponentByClass(c)end))
+            local all=try(function()return actor:K2_GetComponentsByClass(c)end)
+            if type(all)=="table" then for _,raw in ipairs(all) do add(unwrap(raw)) end end
+        end
+    end
+    return table.concat(paths," "):lower()
+end
+
+-- Classify only visible assets; a mixed or unknown container stays in All.
+local function ground_category(low,asset)
+    local function classify(value)
+        if has_any_word(value,{"/weapons/","/weapon/","/attachments/","/standard/weapons/"}) then return "weapon" end
+        if has_any_word(value,{"/ammo/","/ammunition/","ammo_","_ammo","bullet","cartridge","shell"}) then return "ammo" end
+        if has_any_word(value,{"/food/","/medicine/","/meds/","medkit","med_kit","bandage","antirad","anti_rad","bread","sausage","water","vodka","beer","energy_drink","energydrink","nonstop","canned","conserv","healthbox"}) then return "supplies" end
+        if has_any_word(value,WEAPON_AMMO_WORDS) then return "weapon" end
+    end
+    local found={}
+    for path in asset:gmatch("/[^%s]+") do
+        if has_any_word(path,{"/quest/","/questitems/","/quest_items/"}) then found.quest=true end
+        local c=classify(path); if c then found[c]=true end
+    end
+    local c=classify(low); if c then found[c]=true end
+    local one,n=nil,0
+    for k in pairs(found) do one=k;n=n+1 end
+    return n==1 and one~="quest" and one or nil
+end
+M.ground_category=ground_category
+function M.find_ground_weapons(pawn, radius_m, ammo_only, controller, manual_request)
     if not valid(pawn) then return {} end
     local me = try(function() return pawn:K2_GetActorLocation() end)
     if not me or type(me.X) ~= "number" then return {} end
@@ -791,15 +942,18 @@ function M.find_ground_weapons(pawn, radius_m, ammo_only, controller)
     local pickup_allow = {
         "weapon", "gun", "rifle", "pistol", "shotgun", "smg", "wpn",
         "ammo", "bullet", "shell", "grenade", "med", "health", "bandage",
-        "antirad", "food", "bread", "sausage", "water", "vodka", "beer",
+        "antirad", "food", "bread", "sausage", "canned", "conserv", "nonstop", "water", "vodka", "beer",
         "energy", "artifact", "artefact", "detector", "item", "pickup",
         "loot", "box", "crate", "bag", "backpack", "case", "chest", "container",
     }
-    local near_diag = {}
+    local near_diag,near_seen = {},{}
     local function record_near(actor, comp_name, kind, dist, reason)
         if #near_diag >= 16 or dist > 8.0 then return end
         local ac = cls(actor) or "?"
         local id = try(function() return actor:GetFullName() end) or ""
+        local key=id..":"..tostring(reason)
+        if near_seen[key] then return end
+        near_seen[key]=true
         near_diag[#near_diag + 1] = string.format("%s/%s@%.1fm[%s:%s]", short_actor_name(id), ac, dist, comp_name, reason)
     end
     local function consider_actor(actor, ic, kind, comp_name)
@@ -838,18 +992,31 @@ function M.find_ground_weapons(pawn, radius_m, ammo_only, controller)
             return
         end
         -- Direct interaction cannot filter a mixed container's contents.
-        local ammo = has_any_word(low, {"ammo", "bullet", "shell"})
-        if ammo_only and not ammo and (kind == "container" or not has_any_word(low, WEAPON_AMMO_WORDS)) then
+        local asset=kind=="container" and ground_asset(actor) or ""
+        local category=ground_category(low,asset)
+        if kind=="pickup" and not category then asset=ground_asset(actor); category=ground_category(low,asset) end
+        local ammo = has_any_word(low.." "..asset, {"ammo", "bullet", "shell","cartridge","ammunition"})
+        local strict=type(ammo_only)=="string" and ammo_only~="all"
+        if (strict and category~=ammo_only) or (ammo_only==true and not ammo and (kind == "container" or not has_any_word(low, WEAPON_AMMO_WORDS))) then
             rej.ammo = rej.ammo + 1
             record_near(actor, comp_name, kind, dist, "ammo")
             return
         end
         if not pos or type(pos.X) ~= "number" then return end
-        if dist <= max_m and not own(pawn,actor,id) and reachable(pawn,actor,max_m,controller) then
+        local rejected
+        if dist>max_m then rejected="distance"
+        elseif not manual_request and own(pawn,actor,id) then rejected="own_drop"
+        else
+            local ok,why=reachable(pawn,actor,max_m,controller,false,manual_request and category)
+            if not ok then rejected=why
+            elseif why=="pickup_path" then record_near(actor,comp_name,kind,dist,"clear:"..category) end
+        end
+        if not rejected then
             seen[id] = true
-            results[#results + 1] = { actor = actor, ic = ic, id = id, distance = dist, class_name = ac, kind = kind, unload = ammo_only and not ammo }
+            results[#results + 1] = { actor = actor, ic = ic, id = id, distance = dist, class_name = ac, kind = kind, ammo=ammo, category=category, asset=asset, unload = ammo_only==true and not ammo }
         else
             rej.dist = rej.dist + 1
+            record_near(actor,comp_name,kind,dist,tostring(rejected)..":"..(category or "unknown")..":"..(asset or ""):sub(1,100))
         end
     end
     for _, entry in ipairs(comp_classes) do
@@ -880,8 +1047,8 @@ function M.find_ground_weapons(pawn, radius_m, ammo_only, controller)
     for i_r = 1, math.min(#results, 5) do
         local r = results[i_r]
         if (r.distance or 999) <= 4.5 then
-            print(string.format("[LutMasterGroundItem] #%d kind=%s dist=%.1fm cls=%s name=%s\n",
-                i_r, r.kind, r.distance or 0, r.class_name, short_actor_name(r.id)))
+            print(string.format("[LutMasterGroundItem] #%d kind=%s dist=%.1fm cls=%s name=%s ammo=%s asset=%s\n",
+                i_r, r.kind, r.distance or 0, r.class_name, short_actor_name(r.id),tostring(r.ammo),(r.asset or ""):sub(1,180)))
         end
     end
     if #results == 0 then
@@ -930,10 +1097,13 @@ local function redraw_backpack(inv)
     end
 end
 
-function M.collect_ground_weapons(controller, pawn, radius_m, ammo_only, on_done, is_current, source)
+local function collect_ground_pass(controller, pawn, radius_m, ammo_only, on_done, is_current, source, manual_all, seen)
     local inv = active_inv(controller)
     if not inv then on_done(0, 0, nil, "closed"); return end
-    local items = M.find_ground_weapons(pawn, radius_m, ammo_only, controller)
+    local items={}
+    for _,it in ipairs(M.find_ground_weapons(pawn, radius_m, ammo_only, controller, manual_all)) do
+        if not seen[it.id] then seen[it.id]=true; items[#items+1]=it end
+    end
     if #items == 0 then on_done(0, 0, nil, "empty"); return end
 
     local budget=rules.budget(native_inventory.weight(inv))
@@ -965,7 +1135,7 @@ function M.collect_ground_weapons(controller, pawn, radius_m, ammo_only, on_done
     local refresh = "none"
     local function target_disappeared()
         local remaining = {}
-        for _,it in ipairs(M.find_ground_weapons(pawn, radius_m, ammo_only, controller)) do
+        for _,it in ipairs(M.find_ground_weapons(pawn, radius_m, ammo_only, controller, manual_all)) do
             remaining[it.id] = true
         end
         for id in pairs(requested) do
@@ -1030,10 +1200,11 @@ function M.collect_ground_weapons(controller, pawn, radius_m, ammo_only, on_done
         local it = items[i]
         -- Never take from the open corpse grid while interacting with a world item.
         if next(rules.excluded) or next(opt.excluded) then budget.reason="excluded" end
-        if valid(it.actor) and valid(it.ic) and reachable(pawn,it.actor,radius_m,controller)
-           and not own(pawn,it.actor,it.id) and not next(rules.excluded) and not next(opt.excluded)
-           and rules.reserve(budget,M.ground_mass(it)) and
-           (not saved_id or try(function() return it.ic:GetFullName() end) ~= saved_id) then
+        local mass=M.ground_mass(it)
+        if valid(it.actor) and valid(it.ic) and reachable(pawn,it.actor,radius_m,controller,false,manual_all and it.category)
+           and (manual_all or not own(pawn,it.actor,it.id)) and not next(rules.excluded) and not next(opt.excluded)
+           and (not saved_id or try(function() return it.ic:GetFullName() end) ~= saved_id)
+           and (manual_all or rules.reserve(budget,mass)) then
             local old_delay = try(function() return pawn.ObjectInteractDelay end)
             if old_delay ~= nil then pcall(function() pawn.ObjectInteractDelay = 0.0 end) end
             pcall(function() pawn:EnableInteractions() end)
@@ -1054,9 +1225,31 @@ function M.collect_ground_weapons(controller, pawn, radius_m, ammo_only, on_done
             end
             if old_delay ~= nil then pcall(function() pawn.ObjectInteractDelay = old_delay end) end
         end
-        later(35, function() step(i + 1) end)
+        -- Explicit manual ground collection is handled by the game's own pickup
+        -- capacity. Smart-weight limits are still enforced for automatic loot.
+        later(35, function() step(i+1) end)
     end
     step(1)
+end
+
+function M.collect_ground_weapons(controller,pawn,radius_m,mode,on_done,is_current,source,manual_all)
+    local seen,found,sent,delta,passes={},0,0,0,0
+    local function run()
+        if is_current and not is_current() then return end
+        passes=passes+1
+        collect_ground_pass(controller,pawn,radius_m,mode,function(n,commands,change,state)
+            if is_current and not is_current() then return end
+            found=found+n; sent=sent+commands; delta=delta+(change or 0)
+            -- A successful pickup can expose a newly created actor. Only rescan
+            -- after verified progress, never retry the same ID, cap at four passes.
+            if manual_all and commands>0 and change and change>0 and passes<4 then
+                ExecuteWithDelay(180,function() ExecuteInGameThread(run) end); return
+            end
+            print(string.format("[LutMasterGroundBatch] passes=%d found=%d sent=%d delta=%d\n",passes,found,sent,delta))
+            on_done(found,sent,delta>0 and delta or change,delta>0 and "updated" or state)
+        end,is_current,source,manual_all,seen)
+    end
+    run()
 end
 
 return M
